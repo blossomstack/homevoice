@@ -65,10 +65,18 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn speaker(State(app): State<Arc<App>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+async fn speaker(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response {
     if !authorized(&headers, &app.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return StatusCode::UNAUTHORIZED.into_response(); // before anything else, websocket or not
     }
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(e) => return e.into_response(),
+    };
     let ctx = app.ctx.clone();
     ws.on_upgrade(move |socket| session::run(socket, ctx))
 }

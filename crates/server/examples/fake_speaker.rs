@@ -18,7 +18,7 @@ async fn main() -> anyhow::Result<()> {
     let wav = std::fs::read(input)?;
     let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
     let mut mic: Vec<i16> = vec![0; 16000];
-    mic.extend(wav[data..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+    mic.extend(wav[data..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));
     mic.extend(vec![0; 16000 * 25]); // room for the reply and the follow-up window
 
     let mut req = url.as_str().into_client_request()?;

@@ -103,7 +103,7 @@ impl Wake {
         let n = audio.len();
         let out = self.mel_model.run(ort::inputs![Tensor::from_array(([1usize, n], audio))?])?;
         let (_, mel) = out[0].try_extract_tensor::<f32>()?;
-        for frame in mel.chunks_exact(MEL_BINS) {
+        for frame in mel.as_chunks::<MEL_BINS>().0 {
             let mut row = [0f32; MEL_BINS];
             for (r, v) in row.iter_mut().zip(frame) {
                 *r = v / 10.0 + 2.0;
@@ -149,7 +149,7 @@ mod tests {
                 .unwrap();
         let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
         let mut pcm: Vec<i16> = vec![0; 16000];
-        pcm.extend(wav[data..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        pcm.extend(wav[data..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));
         pcm.extend(vec![0; 16000]);
         let mut w = Wake::new(&models, 0.5).unwrap();
         let mut best = 0f32;
@@ -182,7 +182,7 @@ mod frontend_tests {
                 .unwrap();
         let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
         let mut pcm: Vec<i16> = vec![0; 32000];
-        pcm.extend(wav[data..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        pcm.extend(wav[data..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));
         pcm.extend(vec![0; 16000]);
         let mut front = Frontend::new();
         let mut w = Wake::new(&models, 0.5).unwrap();

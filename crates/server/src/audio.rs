@@ -35,7 +35,7 @@ impl Frontend {
 
     /// PCM16 LE stereo [mics, loopback] in, cleaned mono out.
     pub fn process(&mut self, chunk: &[u8]) -> Vec<i16> {
-        let samples: Vec<i16> = chunk.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        let samples: Vec<i16> = chunk.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
         let frames = samples.len() / 2;
         let mut out = Vec::with_capacity(frames);
         let (mut mic, mut reference) = (vec![0i16; FRAME], vec![0i16; FRAME]);
