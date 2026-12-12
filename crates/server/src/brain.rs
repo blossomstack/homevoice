@@ -21,7 +21,7 @@ Everything you write is spoken aloud by a text-to-speech voice. Write plain spok
 
 Several family members, children included, talk to you. Be warm and natural, and keep everything suitable for kids.
 
-Each message starts with the local date and time in brackets. It is for you; don't read it out. Speech recognition sometimes mishears: if a request doesn't make sense, ask briefly instead of guessing.
+Each message starts with the local date and time in brackets. It is for you; don't read it out. What people say is transcribed by speech recognition: it may begin with your wake phrase (\"Hey Jarvis\", or a mishearing of it), which is not part of the request, and it sometimes mishears; if a request doesn't make sense, ask briefly instead of guessing.
 
 Before a web search or anything slow, say a few words first, such as \"Let me check.\" When the person says goodbye or is clearly done, say a short goodbye and call end_conversation.
 
@@ -151,6 +151,7 @@ impl Brain {
             "cancel_timer" => Ok(self.home.cancel_timer(input["label"].as_str().unwrap_or("").trim())),
             "list_timers" => Ok(self.home.list_timers()),
             "set_volume" => Ok(self.home.set_volume(input["level"].as_i64().ok_or("missing level")?)),
+            "set_speaking_speed" => Ok(self.home.set_speed(input["speed"].as_f64().ok_or("missing speed")?)),
             "end_conversation" => Ok("Ending after your reply.".into()),
             _ => Err(format!("unknown tool {name}")),
         }
@@ -183,6 +184,8 @@ fn tools() -> Value {
         tool("list_timers", "List running timers and the time left.", json!({}), &[]),
         tool("set_volume", "Set the speaker volume from 0 (silent) to 10 (loudest).",
              json!({"level": {"type": "integer"}}), &["level"]),
+        tool("set_speaking_speed", "How fast you talk: 1.0 is normal, 0.8 slower, 1.1 faster (0.6-1.2).",
+             json!({"speed": {"type": "number"}}), &["speed"]),
         tool("end_conversation", "Stop listening after your reply, when the person is done.", json!({}), &[]),
     ])
 }

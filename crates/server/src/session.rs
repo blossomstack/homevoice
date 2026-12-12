@@ -21,8 +21,13 @@ use crate::voice::{self, Heard, Listener};
 use crate::wake::Wake;
 
 const LISTEN_FOR: Duration = Duration::from_secs(8); // after the wake word, for speech to start
-const FOLLOW_UP_FOR: Duration = Duration::from_secs(6); // after a reply, for another question
+const FOLLOW_UP_FOR: Duration = Duration::from_secs(8); // after a reply, for another question
 const SPEECH_HOLD: Duration = Duration::from_millis(1500); // partials this recent mean someone is talking
+// The wake word fires a moment after "Jarvis" ends, so a request said in the same breath
+// has already started: the listener gets this much audio from before the wake.
+const PREROLL: usize = audio::MIC_RATE * 3 / 2;
+// What Jarvis said keeps counting as possible echo this long after it stops playing.
+const ECHO_TAIL: Duration = Duration::from_secs(2);
 
 pub struct Ctx {
     pub data: PathBuf,
@@ -73,6 +78,13 @@ struct Session {
     name: String,
     front: Frontend,
     wake: Wake,
+    /// The same model on the mics before echo cancellation, used only while nothing plays:
+    /// noise suppression costs a far-off "hey jarvis" some of its score.
+    wake_raw: Wake,
+    preroll: std::collections::VecDeque<i16>,
+    /// The last reply's text and when it stopped playing, to tell its echo from people.
+    last_said: Option<(String, Instant)>,
+    last_wake: Option<Instant>, // both detectors hear the same phrase: one wake per 2 s
     phase: Phase,
     listener: Option<Listener>,
     heard_tx: mpsc::UnboundedSender<Heard>,
@@ -93,7 +105,11 @@ impl Session {
         Ok(Session {
             ws,
             front: Frontend::new(),
-            wake: Wake::new(&ctx.models, ctx.wake_threshold)?,
+            wake: Wake::new(&ctx.models, ctx.wake_threshold, "clean")?,
+            wake_raw: Wake::new(&ctx.models, ctx.wake_threshold, "raw")?,
+            preroll: std::collections::VecDeque::with_capacity(PREROLL),
+            last_said: None,
+            last_wake: None,
             announce: ctx.home.subscribe(),
             ctx,
             name: "speaker".into(),
@@ -137,11 +153,19 @@ impl Session {
     async fn on_audio(&mut self, chunk: &[u8]) -> anyhow::Result<()> {
         let clean = self.front.process(chunk);
         self.recent.push(chunk, &clean);
-        let woke = self.wake.feed(&clean)?;
-        if let Some(l) = &self.listener {
-            l.push(clean);
+        let mut woke = self.wake.feed(&clean)?;
+        let raw: Vec<i16> = chunk.as_chunks::<4>().0.iter().map(|f| i16::from_le_bytes([f[0], f[1]])).collect();
+        if self.reply.is_none() {
+            woke |= self.wake_raw.feed(&raw)?;
         }
-        if woke {
+        if let Some(l) = &self.listener {
+            l.push(clean.clone());
+        }
+        self.preroll.extend(&clean);
+        let extra = self.preroll.len().saturating_sub(PREROLL);
+        self.preroll.drain(..extra);
+        if woke && self.last_wake.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.last_wake = Some(Instant::now());
             tracing::info!(speaker = %self.name, "hey jarvis");
             self.wake_up().await?;
         }
@@ -153,7 +177,9 @@ impl Session {
         self.stop_reply().await?;
         self.play(audio::chime_wake()).await?;
         if self.listener.is_none() {
-            self.listener = Some(Listener::open(&self.ctx.voice_url, self.heard_tx.clone()));
+            let l = Listener::open(&self.ctx.voice_url, self.heard_tx.clone());
+            l.push(self.preroll.iter().copied().collect());
+            self.listener = Some(l);
         }
         self.last_speech = None;
         self.phase = Phase::Listening { until: Instant::now() + LISTEN_FOR };
@@ -183,6 +209,9 @@ impl Session {
         }
         match heard {
             Heard::Partial(text) => {
+                if self.is_echo(&text) {
+                    return Ok(());
+                }
                 self.last_speech = Some(Instant::now());
                 // Barge-in: real words over the reply stop it. One word may be echo or noise.
                 if self.reply.as_ref().is_some_and(|r| r.audio_started && r.said.is_some()) && substantial(&text) {
@@ -194,6 +223,10 @@ impl Session {
             Heard::Final(text) => {
                 self.last_speech = None;
                 if text.is_empty() {
+                    return Ok(());
+                }
+                if self.is_echo(&text) {
+                    tracing::info!(speaker = %self.name, %text, "ignored own echo");
                     return Ok(());
                 }
                 tracing::info!(speaker = %self.name, %text, "heard");
@@ -222,6 +255,7 @@ impl Session {
         let events = self.events_tx.clone();
         let brain = self.ctx.brain.clone();
         let voice_url = self.ctx.voice_url.clone();
+        let speed = self.ctx.home.speed();
         let question = said.clone();
         let task = tokio::spawn(async move {
             let think = async {
@@ -243,9 +277,14 @@ impl Session {
             };
             let speak = voice::speak(&voice_url, phrase_rx, audio_tx);
             let forward = async {
+                let mut stretch = audio::Stretch::new(speed);
                 while let Some(a) = audio_rx.recv().await {
-                    let _ = events.send((id, Event::Audio(a)));
+                    let out = stretch.push(&a);
+                    if !out.is_empty() {
+                        let _ = events.send((id, Event::Audio(out)));
+                    }
                 }
+                let _ = events.send((id, Event::Audio(stretch.finish())));
             };
             let (end, _, spoken, _) = tokio::join!(think, split, speak, forward);
             let ev = match (end, spoken) {
@@ -276,13 +315,19 @@ impl Session {
         let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(64);
         let events = self.events_tx.clone();
         let voice_url = self.ctx.voice_url.clone();
+        let speed = self.ctx.home.speed();
         let task = tokio::spawn(async move {
             let _ = phrase_tx.send(text).await;
             drop(phrase_tx);
             let forward = async {
+                let mut stretch = audio::Stretch::new(speed);
                 while let Some(a) = audio_rx.recv().await {
-                    let _ = events.send((id, Event::Audio(a)));
+                    let out = stretch.push(&a);
+                    if !out.is_empty() {
+                        let _ = events.send((id, Event::Audio(out)));
+                    }
                 }
+                let _ = events.send((id, Event::Audio(stretch.finish())));
             };
             let (spoken, _) = tokio::join!(voice::speak(&voice_url, phrase_rx, audio_tx), forward);
             let _ = events.send((id, if let Err(e) = spoken { Event::Failed(format!("{e:#}")) } else { Event::Done { end: false } }));
@@ -305,6 +350,7 @@ impl Session {
         let Some(r) = self.reply.as_mut().filter(|r| r.id == id) else { return Ok(()) };
         match ev {
             Event::Text(t) => r.spoken.push_str(&t),
+            Event::Audio(pcm) if pcm.is_empty() => {}
             Event::Audio(pcm) => {
                 if !r.audio_started && r.said.is_some() {
                     tracing::info!(ms = r.started.elapsed().as_millis() as u64, "first audio");
@@ -337,6 +383,7 @@ impl Session {
             && now > r.plays_until + Duration::from_millis(300)
         {
             let announcement = r.said.is_none();
+            self.last_said = Some((r.spoken.clone(), now));
             self.reply = None;
             if end || (announcement && self.listener.is_none()) {
                 self.end_conversation(false).await?;
@@ -380,6 +427,7 @@ impl Session {
     async fn stop_reply(&mut self) -> anyhow::Result<()> {
         if let Some(r) = self.reply.take() {
             r.task.abort();
+            self.last_said = Some((r.spoken.clone(), Instant::now()));
             if r.audio_started {
                 self.send_json(json!({"type": "stop"})).await?;
             }
@@ -397,10 +445,37 @@ impl Session {
         Ok(())
     }
 
+    /// Heard text that is mostly what Jarvis is saying, or just said, is its own voice
+    /// leaking past the echo canceller (it once interrupted its own story).
+    fn is_echo(&self, heard: &str) -> bool {
+        let now = Instant::now();
+        let playing = self.reply.as_ref().filter(|r| r.audio_started).map(|r| r.spoken.as_str());
+        let recent = self.last_said.as_ref().filter(|(_, at)| now - *at < ECHO_TAIL).map(|(t, _)| t.as_str());
+        [playing, recent].into_iter().flatten().any(|said| echo_of(heard, said))
+    }
+
     fn next_reply_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
     }
+}
+
+/// Whether `heard` is mostly made of `said`'s words (or, for Chinese, its characters).
+fn echo_of(heard: &str, said: &str) -> bool {
+    let is_cjk = |c: &char| ('\u{3400}'..='\u{9fff}').contains(c);
+    let heard_cjk: Vec<char> = heard.chars().filter(is_cjk).collect();
+    if heard_cjk.len() >= 2 {
+        let in_said = heard_cjk.iter().filter(|c| said.contains(**c)).count();
+        return in_said * 10 >= heard_cjk.len() * 7;
+    }
+    let words =
+        |t: &str| -> Vec<String> { t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect() };
+    let (heard_words, said_words) = (words(heard), words(said));
+    if heard_words.len() < 2 {
+        return false; // "yes", "stop": too short to call echo
+    }
+    let in_said = heard_words.iter().filter(|w| said_words.contains(w)).count();
+    in_said * 10 >= heard_words.len() * 7
 }
 
 /// Two or more words, or three or more Chinese characters.
@@ -464,6 +539,16 @@ mod tests {
         assert_eq!(p.push(" you? 今天天气很好。明天"), vec!["How are you?", "今天天气很好。"]);
         assert_eq!(p.push(" it's 3.5 degrees"), Vec::<String>::new());
         assert_eq!(p.finish(), Some("明天 it's 3.5 degrees".into()));
+    }
+
+    #[test]
+    fn own_voice_is_echo() {
+        let story = "从前，在一片大森林里，住着一只小红帽。Once upon a time, a girl lived in the forest.";
+        assert!(echo_of("从前，在一片大森林里，周丁。", story)); // a mishearing of the story itself
+        assert!(echo_of("a girl lived in the forest", story));
+        assert!(!echo_of("不好意思，停一下", story));
+        assert!(!echo_of("what time is it", story));
+        assert!(!echo_of("stop", story));
     }
 
     #[test]

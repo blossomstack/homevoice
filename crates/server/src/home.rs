@@ -2,6 +2,7 @@
 //! Speakers subscribe to announcements (a timer going off, a volume change).
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use tokio::sync::broadcast;
@@ -23,11 +24,23 @@ struct Timer {
 pub struct Home {
     tx: broadcast::Sender<Announce>,
     timers: Mutex<Vec<Timer>>,
+    speed: AtomicU32, // f32 bits: how fast Jarvis talks, 1.0 = the voice's own pace
 }
 
 impl Home {
-    pub fn new() -> Self {
-        Home { tx: broadcast::channel(16).0, timers: Mutex::new(Vec::new()) }
+    pub fn new(speed: f32) -> Self {
+        Home { tx: broadcast::channel(16).0, timers: Mutex::new(Vec::new()), speed: AtomicU32::new(speed.to_bits()) }
+    }
+
+    pub fn speed(&self) -> f32 {
+        f32::from_bits(self.speed.load(Ordering::Relaxed))
+    }
+
+    /// 0.6-1.2; applies from the next thing said.
+    pub fn set_speed(&self, speed: f64) -> String {
+        let speed = speed.clamp(0.6, 1.2) as f32;
+        self.speed.store(speed.to_bits(), Ordering::Relaxed);
+        format!("Speaking speed set to {speed:.2}, from your next reply.")
     }
 
     pub fn dump(&self) {

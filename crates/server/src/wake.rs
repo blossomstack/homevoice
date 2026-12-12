@@ -24,6 +24,7 @@ const WARMUP: usize = 5; // openWakeWord zeroes its first 5 predictions
 const COOLDOWN: usize = 25; // 2 s: one phrase fires once
 
 pub struct Wake {
+    label: &'static str,
     mel_model: Session,
     embed_model: Session,
     wake_model: Session,
@@ -56,8 +57,9 @@ fn load(path: &Path) -> Result<Session> {
 }
 
 impl Wake {
-    pub fn new(models: &Path, threshold: f32) -> Result<Self> {
+    pub fn new(models: &Path, threshold: f32, label: &'static str) -> Result<Self> {
         Ok(Wake {
+            label,
             mel_model: load(&models.join("melspectrogram.onnx"))?,
             embed_model: load(&models.join("embedding_model.onnx"))?,
             wake_model: load(&models.join("hey_jarvis_v0.1.onnx"))?,
@@ -82,9 +84,9 @@ impl Wake {
             if self.cooldown > 0 {
                 self.cooldown -= 1;
             } else if self.predictions > WARMUP && score >= 0.2 && score < self.threshold {
-                tracing::info!(score, "wake word near miss");
+                tracing::info!(score, path = self.label, "wake word near miss");
             } else if self.predictions > WARMUP && score >= self.threshold {
-                tracing::info!(score, "wake word");
+                tracing::info!(score, path = self.label, "wake word");
                 fired = true;
                 self.cooldown = COOLDOWN;
             }
@@ -151,7 +153,7 @@ mod tests {
         let mut pcm: Vec<i16> = vec![0; 16000];
         pcm.extend(wav[data..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));
         pcm.extend(vec![0; 16000]);
-        let mut w = Wake::new(&models, 0.5).unwrap();
+        let mut w = Wake::new(&models, 0.5, "test").unwrap();
         let mut best = 0f32;
         for c in pcm.chunks(CHUNK) {
             if c.len() == CHUNK {
@@ -161,7 +163,7 @@ mod tests {
         println!("best score {best}");
         assert!(best > 0.5);
 
-        let mut quiet = Wake::new(&models, 0.5).unwrap();
+        let mut quiet = Wake::new(&models, 0.5, "test").unwrap();
         let noise: Vec<i16> = (0..16000 * 3).map(|i| ((i * 7919 % 2000) as i16) - 1000).collect();
         assert!(!quiet.feed(&noise).unwrap());
     }
@@ -185,7 +187,7 @@ mod frontend_tests {
         pcm.extend(wav[data..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));
         pcm.extend(vec![0; 16000]);
         let mut front = Frontend::new();
-        let mut w = Wake::new(&models, 0.5).unwrap();
+        let mut w = Wake::new(&models, 0.5, "test").unwrap();
         let mut best = 0f32;
         let mut clean = Vec::new();
         for c in pcm.chunks(1600) {

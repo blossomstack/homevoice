@@ -103,3 +103,130 @@ pub fn wav(pcm: &[u8], rate: u32, channels: u16) -> Vec<u8> {
     out.extend_from_slice(pcm);
     out
 }
+
+/// Changes speaking speed without changing pitch (WSOLA), streaming, for 24 kHz mono
+/// PCM16. Each 20 ms output frame is copied from near where the input "should" be and
+/// shifted to line up with the previous frame, then cross-faded in.
+pub struct Stretch {
+    speed: f32,
+    input: Vec<f32>,
+    out: Vec<f32>, // overlap-add accumulator; out[0] is output sample `emitted`
+    emitted: usize,
+    frame: usize,
+    prev: Option<usize>,
+    window: Vec<f32>,
+}
+
+const STRETCH_N: usize = 480; // 20 ms
+const STRETCH_HOP: usize = STRETCH_N / 2;
+const STRETCH_TOL: usize = 120; // 5 ms either way to find the best match
+
+impl Stretch {
+    /// `speed` < 1 is slower. 1.0 passes audio through untouched.
+    pub fn new(speed: f32) -> Self {
+        let window = (0..STRETCH_N).map(|n| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / STRETCH_N as f32).cos()).collect();
+        Stretch { speed, input: Vec::new(), out: Vec::new(), emitted: 0, frame: 0, prev: None, window }
+    }
+
+    pub fn push(&mut self, pcm: &[u8]) -> Vec<u8> {
+        if (self.speed - 1.0).abs() < 0.01 {
+            return pcm.to_vec();
+        }
+        self.input.extend(pcm.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32));
+        self.run(false)
+    }
+
+    /// The rest, once the input has ended.
+    pub fn finish(&mut self) -> Vec<u8> {
+        if (self.speed - 1.0).abs() < 0.01 {
+            return Vec::new();
+        }
+        self.input.extend(std::iter::repeat_n(0.0, STRETCH_N + STRETCH_TOL + STRETCH_HOP));
+        let mut out = self.run(true);
+        out.extend(self.take(self.out.len()));
+        out
+    }
+
+    fn run(&mut self, last: bool) -> Vec<u8> {
+        let mut ready = 0;
+        loop {
+            let nominal = (self.frame as f32 * STRETCH_HOP as f32 * self.speed).round() as usize;
+            let need = nominal + STRETCH_TOL + STRETCH_N + STRETCH_HOP;
+            if need > self.input.len() || (last && nominal >= self.input.len() - STRETCH_N - STRETCH_TOL - STRETCH_HOP) {
+                break;
+            }
+            let pos = match self.prev {
+                None => nominal,
+                Some(prev) => {
+                    // The input that would naturally follow the previous frame, and the
+                    // candidate near `nominal` that resembles it most.
+                    let natural = &self.input[prev + STRETCH_HOP..prev + STRETCH_HOP + STRETCH_HOP];
+                    let lo = nominal.saturating_sub(STRETCH_TOL);
+                    (lo..=nominal + STRETCH_TOL)
+                        .max_by(|&a, &b| {
+                            let corr = |c: usize| natural.iter().zip(&self.input[c..c + STRETCH_HOP]).map(|(x, y)| x * y).sum::<f32>();
+                            corr(a).total_cmp(&corr(b))
+                        })
+                        .unwrap()
+                }
+            };
+            let at = self.frame * STRETCH_HOP - self.emitted;
+            if self.out.len() < at + STRETCH_N {
+                self.out.resize(at + STRETCH_N, 0.0);
+            }
+            for n in 0..STRETCH_N {
+                self.out[at + n] += self.window[n] * self.input[pos + n];
+            }
+            self.prev = Some(pos);
+            self.frame += 1;
+            ready = at + STRETCH_HOP; // everything before the next frame's start is final
+        }
+        self.take(ready)
+    }
+
+    fn take(&mut self, n: usize) -> Vec<u8> {
+        let n = n.min(self.out.len());
+        self.emitted += n;
+        self.out.drain(..n).flat_map(|v| (v.clamp(-32768.0, 32767.0) as i16).to_le_bytes()).collect()
+    }
+}
+
+#[cfg(test)]
+mod stretch_tests {
+    use super::*;
+
+    fn sine(hz: f32, secs: f32) -> Vec<u8> {
+        (0..(PLAY_RATE as f32 * secs) as usize)
+            .flat_map(|i| (((2.0 * std::f32::consts::PI * hz * i as f32 / PLAY_RATE as f32).sin() * 8000.0) as i16).to_le_bytes())
+            .collect()
+    }
+
+    fn zero_crossings(pcm: &[u8]) -> usize {
+        let s: Vec<i16> = pcm.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+        s.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count()
+    }
+
+    #[test]
+    fn slower_keeps_pitch() {
+        let input = sine(220.0, 2.0);
+        let mut st = Stretch::new(0.8);
+        let mut out = Vec::new();
+        for c in input.chunks(4800) {
+            out.extend(st.push(c));
+        }
+        out.extend(st.finish());
+        let ratio = out.len() as f32 / input.len() as f32;
+        assert!((ratio - 1.25).abs() < 0.05, "length ratio {ratio}");
+        // Same pitch: zero crossings per second stay at 2 × 220.
+        let per_sec = zero_crossings(&out) as f32 / (out.len() as f32 / 2.0 / PLAY_RATE as f32);
+        assert!((per_sec - 440.0).abs() < 15.0, "{per_sec} crossings/s");
+    }
+
+    #[test]
+    fn normal_speed_passes_through() {
+        let input = sine(220.0, 0.5);
+        let mut st = Stretch::new(1.0);
+        assert_eq!(st.push(&input), input);
+        assert!(st.finish().is_empty());
+    }
+}

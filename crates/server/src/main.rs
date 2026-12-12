@@ -40,17 +40,17 @@ async fn main() -> Result<()> {
     let data = std::path::PathBuf::from(env_or("HOMEVOICE_DATA", "/data"));
     std::fs::create_dir_all(&data).context("creating the data dir")?;
     let claude = claude::Claude::new(env("ANTHROPIC_API_KEY")?, env_or("CLAUDE_MODEL", "claude-opus-5-5"), env_or("CLAUDE_EFFORT", "low"));
-    let home = Arc::new(home::Home::new());
+    let home = Arc::new(home::Home::new(env_or("SPEAKING_SPEED", "0.9").parse().context("SPEAKING_SPEED")?));
     let brain = Arc::new(brain::Brain::new(claude, home.clone(), data.join("memory.md"), std::env::var("HOMEVOICE_LOCATION").ok()));
     let ctx = Arc::new(session::Ctx {
         data: data.clone(),
         voice_url: env("VOICE_URL")?,
         models: env_or("HOMEVOICE_MODELS", "/models").into(),
-        wake_threshold: env_or("WAKE_THRESHOLD", "0.5").parse().context("WAKE_THRESHOLD")?,
+        wake_threshold: env_or("WAKE_THRESHOLD", "0.35").parse().context("WAKE_THRESHOLD")?,
         brain,
         home,
     });
-    wake::Wake::new(&ctx.models, ctx.wake_threshold).context("wake word models")?; // fail at start, not on connect
+    wake::Wake::new(&ctx.models, ctx.wake_threshold, "check").context("wake word models")?; // fail at start, not on connect
     let app = Arc::new(App { token: env("HOMEVOICE_TOKEN")?, ctx });
 
     let router = Router::new()

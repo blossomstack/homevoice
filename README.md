@@ -15,7 +15,7 @@ LX01 speaker ──LAN ws──▶ homevoice server (homelab) ──▶ Claude (
 
 ## What Jarvis can do
 
-Open conversation, answers from the web, timers ("set a pasta timer for nine minutes"), volume, and remembering facts about the family ("remember that Mia is allergic to peanuts"). After a reply it keeps listening for a few seconds, so a follow-up needs no wake word. Speaking over a reply stops it.
+Open conversation, answers from the web, timers ("set a pasta timer for nine minutes"), volume, and remembering facts about the family ("remember that Mia is allergic to peanuts"). Say it in one breath ("Hey Jarvis, what's the weather?") or pause after the chime. After a reply it keeps listening for 8 seconds, so a follow-up needs no wake word. Speaking over a reply stops it; its own voice leaking back into the mics doesn't. "Talk slower" or "faster" changes how fast it speaks.
 
 ## Running the server
 
@@ -33,7 +33,8 @@ docker run -p 8795:8795 -v homevoice-data:/data \
 | `CLAUDE_MODEL` | `claude-opus-5-5` | |
 | `CLAUDE_EFFORT` | `low` | Spoken replies need speed more than depth |
 | `HOMEVOICE_LOCATION` | unset | Where the home is, for weather and local questions |
-| `WAKE_THRESHOLD` | `0.5` | Raise if it wakes by itself, lower if it misses you |
+| `WAKE_THRESHOLD` | `0.35` | Raise if it wakes by itself, lower if it misses you |
+| `SPEAKING_SPEED` | `0.9` | Starting speed (0.6-1.2); "talk slower" changes it until the server restarts |
 | `TZ` | `UTC` | Jarvis's clock |
 | `HOMEVOICE_DATA` | `/data` | `memory.md` (what Jarvis remembers) and debug dumps |
 
