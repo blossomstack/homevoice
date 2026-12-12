@@ -1,0 +1,12 @@
+[workspace]
+members = ["crates/speaker", "crates/server"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

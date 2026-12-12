@@ -1,0 +1,52 @@
+#!/bin/sh
+# Flashes a homevoice rootfs to the speaker's spare slot and reboots into it.
+#
+#   os/flash.sh <rootfs.img> [ssh-host]      (default host: lx01)
+#
+# The LX01 has two slots (kernel1+rootfs1, kernel2+rootfs2). This writes the slot that
+# is NOT running, copies the running kernel next to it (the rootfs's kernel modules
+# must match), verifies both by reading them back, then does what Xiaomi's own updater
+# does: `write_misc -o 1` and reboot. The bootloader switches slots; the new system
+# marks itself good at the end of boot (aw_upgrade_autorun), and a slot that never
+# gets there is counted failed and the bootloader falls back to the last good one.
+set -eu
+
+img=$1 host=${2:-lx01}
+q() { ssh -o LogLevel=ERROR "$host" "echo @@; $1" 2>&1 | awk 'f; /^@@$/ {f=1}'; }
+md5() { if command -v md5sum >/dev/null; then md5sum | cut -d' ' -f1; else command md5 -q; fi; }
+
+root=$(q 'cat /proc/cmdline' | sed -n 's/.*root=\/dev\/\([a-z]*\).*/\1/p')
+case $root in
+	nandc) cur=1 new=2 ;;
+	nande) cur=2 new=1 ;;
+	*) echo "unexpected root device '$root'" >&2; exit 1 ;;
+esac
+echo "running slot $cur, writing slot $new"
+
+size=$(wc -c < "$img" | tr -d ' ')
+want=$(md5 < "$img")
+ssh -o LogLevel=ERROR "$host" "dd of=/dev/by-name/rootfs$new bs=64k 2>/dev/null && sync" < "$img"
+got=$(q "head -c $size /dev/by-name/rootfs$new | md5sum" | cut -d' ' -f1)
+[ "$got" = "$want" ] || { echo "rootfs$new readback mismatch ($got != $want)" >&2; exit 1; }
+echo "rootfs$new written and verified"
+
+q "dd if=/dev/by-name/kernel$cur of=/dev/by-name/kernel$new bs=64k 2>/dev/null && sync"
+k1=$(q "md5sum /dev/by-name/kernel$cur" | cut -d' ' -f1)
+k2=$(q "md5sum /dev/by-name/kernel$new" | cut -d' ' -f1)
+[ "$k1" = "$k2" ] || { echo "kernel$new copy mismatch" >&2; exit 1; }
+echo "kernel$new copied from kernel$cur and verified"
+
+q 'write_misc -o 1 && sync'
+echo "rebooting into slot $new"
+q 'reboot' || true
+sleep 20
+for _ in $(seq 1 30); do
+	if now=$(q 'cat /proc/cmdline' 2>/dev/null) && [ -n "$now" ]; then
+		echo "back up: $(echo "$now" | sed -n 's/.*\(root=[^ ]*\).*/\1/p')"
+		q 'ps | grep [h]omevoice-speaker' || true
+		exit 0
+	fi
+	sleep 5
+done
+echo "no ssh after 3 minutes; a slot that fails to boot is retried, then the bootloader falls back" >&2
+exit 1

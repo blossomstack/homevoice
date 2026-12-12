@@ -1,0 +1,2 @@
+  homevoice (Xiaomi LX01, Tina Linux without Xiaomi's services)
+  client: /usr/bin/homevoice-speaker   settings: /data/homevoice/   logs: logread
