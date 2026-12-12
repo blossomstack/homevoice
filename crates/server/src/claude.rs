@@ -32,9 +32,19 @@ impl Claude {
         Claude { http, key, model, effort }
     }
 
+    fn is_haiku(&self) -> bool {
+        self.model.starts_with("claude-haiku")
+    }
+
+    /// The web search tool this model takes: Haiku only has the basic version.
+    pub fn web_search(&self) -> Value {
+        let kind = if self.is_haiku() { "web_search_20250305" } else { "web_search_20260209" };
+        json!({"type": kind, "name": "web_search", "max_uses": 3})
+    }
+
     /// One request. Text deltas go to `text` as they stream; returns the whole turn.
     pub async fn turn(&self, system: &str, tools: &Value, messages: &[Value], text: &mpsc::UnboundedSender<String>) -> Result<Turn> {
-        let body = json!({
+        let mut body = json!({
             "model": self.model,
             "max_tokens": 8000,
             "stream": true,
@@ -42,20 +52,18 @@ impl Claude {
             "tools": tools,
             "messages": messages,
             "output_config": {"effort": self.effort},
-            "fallbacks": "default",
         });
+        if !self.is_haiku() {
+            body["fallbacks"] = json!("default"); // Haiku rejects server-side fallbacks
+        }
         let mut attempt = 0;
         let resp = loop {
             attempt += 1;
-            let r = self
-                .http
-                .post(URL)
-                .header("x-api-key", &self.key)
-                .header("anthropic-version", "2023-06-01")
-                .header("anthropic-beta", BETAS)
-                .json(&body)
-                .send()
-                .await;
+            let mut req = self.http.post(URL).header("x-api-key", &self.key).header("anthropic-version", "2023-06-01");
+            if !self.is_haiku() {
+                req = req.header("anthropic-beta", BETAS);
+            }
+            let r = req.json(&body).send().await;
             match r {
                 Ok(r) if r.status().is_success() => break r,
                 Ok(r) if attempt < 3 && (r.status().as_u16() == 429 || r.status().as_u16() == 529 || r.status().is_server_error()) => {

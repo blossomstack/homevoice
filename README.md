@@ -30,7 +30,7 @@ docker run -p 8795:8795 -v homevoice-data:/data \
 | `HOMEVOICE_TOKEN` | required | Bearer token speakers send |
 | `ANTHROPIC_API_KEY` | required | |
 | `VOICE_URL` | required | Voice server: `/listen` (speech to text) and `/speak` |
-| `CLAUDE_MODEL` | `claude-opus-5-5` | |
+| `CLAUDE_MODEL` | `claude-opus-5-5` | `claude-haiku-5-5` answers faster (it gets the basic web search and no refusal fallback) |
 | `CLAUDE_EFFORT` | `low` | Spoken replies need speed more than depth |
 | `HOMEVOICE_LOCATION` | unset | Where the home is, for weather and local questions |
 | `WAKE_THRESHOLD` | `0.35` | Raise if it wakes by itself, lower if it misses you |
