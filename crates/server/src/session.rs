@@ -85,6 +85,7 @@ struct Session {
     /// The last reply's text and when it stopped playing, to tell its echo from people.
     last_said: Option<(String, Instant)>,
     last_wake: Option<Instant>, // both detectors hear the same phrase: one wake per 2 s
+    heard_since_wake: bool,
     phase: Phase,
     listener: Option<Listener>,
     heard_tx: mpsc::UnboundedSender<Heard>,
@@ -110,6 +111,7 @@ impl Session {
             preroll: std::collections::VecDeque::with_capacity(PREROLL),
             last_said: None,
             last_wake: None,
+            heard_since_wake: true,
             announce: ctx.home.subscribe(),
             ctx,
             name: "speaker".into(),
@@ -142,7 +144,7 @@ impl Session {
                 a = self.announce.recv() => match a {
                     Ok(Announce::Alarm(text)) => self.announce_alarm(text).await?,
                     Ok(Announce::Volume(v)) => self.send_json(json!({"type": "volume", "value": v})).await?,
-                    Ok(Announce::Dump) => self.recent.dump(&self.ctx.data, &self.name),
+                    Ok(Announce::Dump) => self.recent.dump(&self.ctx.data, &self.name, usize::MAX),
                     Err(_) => {}
                 },
                 _ = tick.tick() => self.on_tick().await?,
@@ -182,6 +184,7 @@ impl Session {
             self.listener = Some(l);
         }
         self.last_speech = None;
+        self.heard_since_wake = false;
         self.phase = Phase::Listening { until: Instant::now() + LISTEN_FOR };
         Ok(())
     }
@@ -229,8 +232,17 @@ impl Session {
                     tracing::info!(speaker = %self.name, %text, "ignored own echo");
                     return Ok(());
                 }
+                let Some(request) = without_wake_phrase(&text) else {
+                    // Only "Hey Jarvis" (the pre-roll, or a pause after the name): keep listening.
+                    tracing::info!(speaker = %self.name, %text, "only the wake phrase");
+                    if let Phase::Listening { .. } = self.phase {
+                        self.phase = Phase::Listening { until: Instant::now() + LISTEN_FOR };
+                    }
+                    return Ok(());
+                };
                 tracing::info!(speaker = %self.name, %text, "heard");
-                let mut said = text;
+                self.heard_since_wake = true;
+                let mut said = request;
                 if let Some(r) = &self.reply
                     && !r.audio_started
                     && let Some(prev) = &r.said
@@ -361,7 +373,11 @@ impl Session {
                 self.ws.send(Message::Binary(pcm.into())).await?;
             }
             Event::Done { end } => {
-                tracing::info!(reply = %r.spoken.trim(), "replied");
+                if r.spoken.trim() == SILENT {
+                    tracing::info!("not meant for Jarvis, stayed quiet");
+                } else {
+                    tracing::info!(reply = %r.spoken.trim(), "replied");
+                }
                 r.done = Some(end);
             }
             Event::Failed(e) => {
@@ -404,6 +420,12 @@ impl Session {
     }
 
     async fn end_conversation(&mut self, chime: bool) -> anyhow::Result<()> {
+        if !self.heard_since_wake {
+            // Woke, then heard nothing: a false wake, or speech the recognizer missed.
+            // Keep the audio to tell which (see MISSED_KEEP).
+            self.recent.dump(&self.ctx.data.join("missed"), &self.name, MISSED_KEEP);
+            self.heard_since_wake = true;
+        }
         self.listener = None;
         self.phase = Phase::Idle;
         if chime {
@@ -478,10 +500,36 @@ fn echo_of(heard: &str, said: &str) -> bool {
     in_said * 10 >= heard_words.len() * 7
 }
 
-/// Two or more words, or three or more Chinese characters.
+/// Three or more words, or four or more Chinese characters: enough to be someone talking.
 fn substantial(text: &str) -> bool {
     let cjk = text.chars().filter(|c| ('\u{3400}'..='\u{9fff}').contains(c)).count();
-    cjk >= 3 || text.split_whitespace().count() >= 2
+    cjk >= 4 || text.split_whitespace().count() >= 3
+}
+
+/// What Claude answers when the speech wasn't meant for it.
+const SILENT: &str = "<silent/>";
+/// How many missed-wake recordings to keep.
+const MISSED_KEEP: usize = 40;
+
+/// The request without a leading "Hey Jarvis" (or a mishearing of it); None when the
+/// wake phrase is all there is.
+fn without_wake_phrase(text: &str) -> Option<String> {
+    const GREETINGS: [&str; 7] = ["hey", "hi", "hello", "hay", "嘿", "嗨", "黑"];
+    const NAMES: [&str; 8] = ["jarvis", "jervis", "javis", "jarvas", "贾维斯", "加维斯", "嘉维斯", "佳维斯"];
+    let skip = |t: &str| t.trim_start_matches(|c: char| !c.is_alphanumeric()).to_string();
+    let lower = text.to_lowercase();
+    let mut rest = skip(&lower);
+    if let Some(g) = GREETINGS.iter().find(|g| rest.starts_with(*g)) {
+        rest = skip(&rest[g.len()..]);
+    }
+    let Some(n) = NAMES.iter().find(|n| rest.starts_with(*n)) else { return Some(text.to_string()) };
+    let rest = skip(&rest[n.len()..]);
+    // Cut the original (not the lowercased copy) at the same distance from the end,
+    // unless lowercasing changed the length (a few non-English letters do).
+    let cut = text.len().wrapping_sub(rest.len());
+    let tail =
+        if lower.len() == text.len() && text.is_char_boundary(cut) { text[cut..].trim().to_string() } else { rest.trim().to_string() };
+    (!tail.trim_matches(|c: char| !c.is_alphanumeric()).is_empty()).then_some(tail)
 }
 
 /// Splits streamed text into speakable phrases at sentence ends.
@@ -522,6 +570,7 @@ impl Phrases {
 
 /// Drops markdown the model shouldn't have written anyway.
 fn clean(s: &str) -> Option<String> {
+    let s = s.replace(SILENT, "");
     let s: String = s.chars().filter(|c| !matches!(c, '*' | '#' | '`' | '_')).collect();
     let s = s.trim();
     (!s.is_empty()).then(|| s.to_string())
@@ -554,9 +603,27 @@ mod tests {
     #[test]
     fn substantial_speech() {
         assert!(!substantial("Okay"));
-        assert!(substantial("wait stop"));
-        assert!(!substantial("好的"));
-        assert!(substantial("等一下"));
+        assert!(!substantial("wait stop"));
+        assert!(substantial("wait stop please"));
+        assert!(!substantial("等一下"));
+        assert!(substantial("等一下啊你"));
+    }
+
+    #[test]
+    fn wake_phrase_is_not_the_request() {
+        assert_eq!(without_wake_phrase("Hey Jarvis."), None);
+        assert_eq!(without_wake_phrase("嘿，贾维斯。"), None);
+        assert_eq!(without_wake_phrase("Hey Jarvis, what time is it?").as_deref(), Some("what time is it?"));
+        assert_eq!(without_wake_phrase("Jarvis 现在几点？").as_deref(), Some("现在几点？"));
+        assert_eq!(without_wake_phrase("Hey, what's up?").as_deref(), Some("Hey, what's up?"));
+        assert_eq!(without_wake_phrase("现在几点了？").as_deref(), Some("现在几点了？"));
+    }
+
+    #[test]
+    fn silent_reply_is_never_spoken() {
+        let mut p = Phrases::default();
+        assert!(p.push("<silent/>\n").is_empty());
+        assert_eq!(p.finish(), None);
     }
 }
 
@@ -582,7 +649,13 @@ impl Recent {
         }
     }
 
-    fn dump(&self, dir: &std::path::Path, name: &str) {
+    /// Writes the recent audio into `dir`, unless `dir` already holds `keep` recordings.
+    fn dump(&self, dir: &std::path::Path, name: &str, keep: usize) {
+        let _ = std::fs::create_dir_all(dir);
+        let existing = std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0);
+        if existing / 2 >= keep {
+            return;
+        }
         let stamp = jiff::Timestamp::now().as_second();
         let raw: Vec<u8> = self.raw.iter().copied().collect();
         let clean: Vec<u8> = self.clean.iter().flat_map(|s| s.to_le_bytes()).collect();
