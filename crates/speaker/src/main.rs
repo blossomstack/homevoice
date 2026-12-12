@@ -4,9 +4,11 @@
 //! server does the wake word, echo cancellation and everything else; this stays dumb.
 //! Protocol: see PROTOCOL.md at the repo root.
 
+mod buttons;
 mod capture;
 mod player;
 
+use std::cell::Cell;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -17,12 +19,30 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+use buttons::Button;
 use player::Player;
 
 struct Args {
     server: String,
     token: String,
     name: String,
+}
+
+/// The line-out level (0-31), changed by the buttons and by the server.
+struct Volume(Cell<i32>);
+
+impl Volume {
+    fn set(&self, v: i32) {
+        let v = v.clamp(0, 31);
+        self.0.set(v);
+        if let Err(e) = Command::new("amixer").args(["-q", "-c", "0", "cset", "name=lineout volume", &v.to_string()]).status() {
+            log::warn!("volume: {e}");
+        }
+    }
+
+    fn step(&self, by: i32) {
+        self.set(self.0.get() + by);
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -35,19 +55,24 @@ async fn main() -> Result<()> {
         token: std::fs::read_to_string(&token_file).with_context(|| format!("reading {token_file}"))?.trim().into(),
         name: pargs.value_from_str("--name").unwrap_or("lx01".into()),
     };
-    set_volume(pargs.value_from_str("--volume").unwrap_or(20));
+    let volume = Volume(Cell::new(0));
+    volume.set(pargs.value_from_str("--volume").unwrap_or(20));
+    let buttons_path: String = pargs.value_from_str("--buttons").unwrap_or("/dev/input/event1".into());
 
     let (mic_tx, mut mic) = mpsc::channel(8);
     capture::spawn(mic_tx);
     let (play_tx, mut playback) = mpsc::unbounded_channel();
     let player = Player::new(play_tx);
+    let (button_tx, mut buttons) = mpsc::unbounded_channel();
+    buttons::spawn(buttons_path, button_tx);
+    let local = Local { player, volume };
 
     let mut backoff = Duration::from_secs(1);
     loop {
         let started = Instant::now();
-        let err = session(&args, &mut mic, &player, &mut playback).await;
+        let err = session(&args, &local, &mut mic, &mut playback, &mut buttons).await;
         log::warn!("disconnected: {err:#}");
-        player.stop();
+        local.player.stop();
         if started.elapsed() > Duration::from_secs(30) {
             backoff = Duration::from_secs(1);
         }
@@ -56,11 +81,17 @@ async fn main() -> Result<()> {
     }
 }
 
+struct Local {
+    player: Player,
+    volume: Volume,
+}
+
 async fn session(
     args: &Args,
+    local: &Local,
     mic: &mut mpsc::Receiver<Vec<u8>>,
-    player: &Player,
     playback: &mut mpsc::UnboundedReceiver<bool>,
+    buttons: &mut mpsc::UnboundedReceiver<Button>,
 ) -> anyhow::Error {
     let run = async {
         let mut req = args.server.as_str().into_client_request()?;
@@ -72,15 +103,21 @@ async fn session(
         tx.send(Message::text(serde_json::json!({"type": "hello", "name": args.name}).to_string())).await?;
         while mic.try_recv().is_ok() {} // captured while disconnected: stale
         while playback.try_recv().is_ok() {}
+        while buttons.try_recv().is_ok() {} // pressed while disconnected: nobody heard
         loop {
             tokio::select! {
                 Some(chunk) = mic.recv() => tx.send(Message::binary(chunk)).await?,
                 Some(playing) = playback.recv() => {
                     tx.send(Message::text(serde_json::json!({"type": "playback", "playing": playing}).to_string())).await?;
                 }
+                Some(b) = buttons.recv() => match b {
+                    Button::VolumeDown => local.volume.step(-3),
+                    Button::VolumeUp => local.volume.step(3),
+                    Button::Talk => tx.send(Message::text(serde_json::json!({"type": "button", "name": "talk"}).to_string())).await?,
+                },
                 msg = rx.next() => match msg.context("server closed")?? {
-                    Message::Binary(pcm) => player.play(pcm.to_vec()),
-                    Message::Text(t) => handle(&t, player),
+                    Message::Binary(pcm) => local.player.play(pcm.to_vec()),
+                    Message::Text(t) => handle(&t, local),
                     Message::Close(_) => anyhow::bail!("server closed"),
                     _ => {}
                 },
@@ -100,18 +137,10 @@ enum Control {
     Volume { value: i32 },
 }
 
-fn handle(text: &str, player: &Player) {
+fn handle(text: &str, local: &Local) {
     match serde_json::from_str::<Control>(text) {
-        Ok(Control::Stop) => player.stop(),
-        Ok(Control::Volume { value }) => set_volume(value),
+        Ok(Control::Stop) => local.player.stop(),
+        Ok(Control::Volume { value }) => local.volume.set(value),
         Err(e) => log::warn!("bad message {text}: {e}"),
-    }
-}
-
-/// Loudness is the codec's line-out (0-31); ALSA's softvol stays at its default.
-fn set_volume(v: i32) {
-    let v = v.clamp(0, 31);
-    if let Err(e) = Command::new("amixer").args(["-q", "-c", "0", "cset", "name=lineout volume", &v.to_string()]).status() {
-        log::warn!("volume: {e}");
     }
 }

@@ -12,6 +12,7 @@ A wrong token gets `401` before the upgrade. The speaker reconnects on its own (
 |---|---|
 | `{"type": "hello", "name": "lx01"}` | First message after connecting. |
 | `{"type": "playback", "playing": true \| false}` | When playback starts, and when it ends or is stopped. Informational. |
+| `{"type": "button", "name": "talk"}` | The talk button was pressed: listen as if the wake word was said. (Volume buttons are handled on the speaker.) |
 
 ## Server → speaker
 

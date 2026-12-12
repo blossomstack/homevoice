@@ -54,6 +54,7 @@ struct Reply {
     audio_started: bool,
     done: Option<bool>,   // Some(end) once all audio was sent
     plays_until: Instant, // when the audio sent so far will have finished on the speaker
+    started: Instant,
 }
 
 pub async fn run(socket: WebSocket, ctx: Arc<Ctx>) {
@@ -115,7 +116,7 @@ impl Session {
             tokio::select! {
                 msg = self.ws.next() => match msg {
                     Some(Ok(Message::Binary(b))) => self.on_audio(&b).await?,
-                    Some(Ok(Message::Text(t))) => self.on_message(&t),
+                    Some(Ok(Message::Text(t))) => self.on_message(&t).await?,
                     Some(Ok(Message::Close(_))) | None => anyhow::bail!("closed"),
                     Some(Ok(_)) => {}
                     Some(Err(e)) => return Err(e.into()),
@@ -142,18 +143,24 @@ impl Session {
         }
         if woke {
             tracing::info!(speaker = %self.name, "hey jarvis");
-            self.stop_reply().await?;
-            self.play(audio::chime_wake()).await?;
-            if self.listener.is_none() {
-                self.listener = Some(Listener::open(&self.ctx.voice_url, self.heard_tx.clone()));
-            }
-            self.last_speech = None;
-            self.phase = Phase::Listening { until: Instant::now() + LISTEN_FOR };
+            self.wake_up().await?;
         }
         Ok(())
     }
 
-    fn on_message(&mut self, text: &str) {
+    /// The wake word or the talk button: stop whatever is playing and listen.
+    async fn wake_up(&mut self) -> anyhow::Result<()> {
+        self.stop_reply().await?;
+        self.play(audio::chime_wake()).await?;
+        if self.listener.is_none() {
+            self.listener = Some(Listener::open(&self.ctx.voice_url, self.heard_tx.clone()));
+        }
+        self.last_speech = None;
+        self.phase = Phase::Listening { until: Instant::now() + LISTEN_FOR };
+        Ok(())
+    }
+
+    async fn on_message(&mut self, text: &str) -> anyhow::Result<()> {
         let v: Value = serde_json::from_str(text).unwrap_or_default();
         match v["type"].as_str() {
             Some("hello") => {
@@ -161,8 +168,13 @@ impl Session {
                 tracing::info!(speaker = %self.name, "connected");
             }
             Some("playback") => {}
+            Some("button") if v["name"] == "talk" => {
+                tracing::info!(speaker = %self.name, "talk button");
+                self.wake_up().await?;
+            }
             _ => tracing::warn!("unknown message: {text}"),
         }
+        Ok(())
     }
 
     async fn on_heard(&mut self, heard: Heard) -> anyhow::Result<()> {
@@ -250,6 +262,7 @@ impl Session {
             audio_started: false,
             done: None,
             plays_until: Instant::now(),
+            started: Instant::now(),
         });
         self.phase = Phase::Replying;
     }
@@ -274,8 +287,16 @@ impl Session {
             let (spoken, _) = tokio::join!(voice::speak(&voice_url, phrase_rx, audio_tx), forward);
             let _ = events.send((id, if let Err(e) = spoken { Event::Failed(format!("{e:#}")) } else { Event::Done { end: false } }));
         });
-        self.reply =
-            Some(Reply { id, task, said: None, spoken: String::new(), audio_started: false, done: None, plays_until: Instant::now() });
+        self.reply = Some(Reply {
+            id,
+            task,
+            said: None,
+            spoken: String::new(),
+            audio_started: false,
+            done: None,
+            plays_until: Instant::now(),
+            started: Instant::now(),
+        });
         self.phase = Phase::Replying;
         Ok(())
     }
@@ -285,6 +306,9 @@ impl Session {
         match ev {
             Event::Text(t) => r.spoken.push_str(&t),
             Event::Audio(pcm) => {
+                if !r.audio_started && r.said.is_some() {
+                    tracing::info!(ms = r.started.elapsed().as_millis() as u64, "first audio");
+                }
                 r.audio_started = true;
                 let now = Instant::now();
                 r.plays_until = r.plays_until.max(now) + Duration::from_secs_f64(pcm.len() as f64 / 2.0 / PLAY_RATE as f64);

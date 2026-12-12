@@ -8,12 +8,18 @@ STOP=10
 USE_PROCD=1
 
 start_service() {
+	# Xiaomi's services kept the clock; without them nothing does.
+	procd_open_instance ntp
+	procd_set_param command /usr/sbin/ntpd -n -p pool.ntp.org -p time.cloudflare.com
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+
 	[ -f /data/homevoice/config ] || {
 		logger -t homevoice -p 3 "no /data/homevoice/config, not starting"
 		return
 	}
 	. /data/homevoice/config
-	procd_open_instance
+	procd_open_instance speaker
 	procd_set_param command /usr/bin/homevoice-speaker \
 		--server "$SERVER" --name "${NAME:-lx01}" --volume "${VOLUME:-20}" \
 		--token-file /data/homevoice/token
