@@ -1,0 +1,4 @@
+/target
+/models
+*.wav
+!crates/server/tests/data/*.wav

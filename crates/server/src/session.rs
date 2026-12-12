@@ -1,0 +1,513 @@
+//! One connected speaker: wake word → listen → reply → follow-up, with barge-in.
+//!
+//! Idle: only the wake word runs. On "hey jarvis": chime, open a listener, wait for speech.
+//! A finished utterance starts a reply (Claude → speech → speaker). After the reply has
+//! played, listen a few more seconds for a follow-up without the wake word, then go idle.
+//! Speaking over a reply (or saying the wake word) stops it at once.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::ws::{Message, WebSocket};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, mpsc};
+
+use crate::audio::{self, Frontend, PLAY_RATE};
+use crate::brain::Brain;
+use crate::home::{Announce, Home};
+use crate::voice::{self, Heard, Listener};
+use crate::wake::Wake;
+
+const LISTEN_FOR: Duration = Duration::from_secs(8); // after the wake word, for speech to start
+const FOLLOW_UP_FOR: Duration = Duration::from_secs(6); // after a reply, for another question
+const SPEECH_HOLD: Duration = Duration::from_millis(1500); // partials this recent mean someone is talking
+
+pub struct Ctx {
+    pub data: PathBuf,
+    pub voice_url: String,
+    pub models: PathBuf,
+    pub wake_threshold: f32,
+    pub brain: Arc<Brain>,
+    pub home: Arc<Home>,
+}
+
+enum Phase {
+    Idle,
+    Listening { until: Instant },
+    Replying,
+}
+
+enum Event {
+    Audio(Vec<u8>),
+    Text(String),
+    Done { end: bool },
+    Failed(String),
+}
+
+struct Reply {
+    id: u64,
+    task: tokio::task::JoinHandle<()>,
+    said: Option<String>, // None for an announcement
+    spoken: String,
+    audio_started: bool,
+    done: Option<bool>,   // Some(end) once all audio was sent
+    plays_until: Instant, // when the audio sent so far will have finished on the speaker
+    started: Instant,
+}
+
+pub async fn run(socket: WebSocket, ctx: Arc<Ctx>) {
+    let mut s = match Session::new(socket, ctx) {
+        Ok(s) => s,
+        Err(e) => return tracing::error!("session setup: {e:#}"),
+    };
+    if let Err(e) = s.run().await {
+        tracing::info!("speaker gone: {e:#}");
+    }
+}
+
+struct Session {
+    ws: WebSocket,
+    ctx: Arc<Ctx>,
+    name: String,
+    front: Frontend,
+    wake: Wake,
+    phase: Phase,
+    listener: Option<Listener>,
+    heard_tx: mpsc::UnboundedSender<Heard>,
+    heard: mpsc::UnboundedReceiver<Heard>,
+    events_tx: mpsc::UnboundedSender<(u64, Event)>,
+    events: mpsc::UnboundedReceiver<(u64, Event)>,
+    announce: broadcast::Receiver<Announce>,
+    reply: Option<Reply>,
+    next_id: u64,
+    last_speech: Option<Instant>,
+    recent: Recent,
+}
+
+impl Session {
+    fn new(ws: WebSocket, ctx: Arc<Ctx>) -> anyhow::Result<Self> {
+        let (heard_tx, heard) = mpsc::unbounded_channel();
+        let (events_tx, events) = mpsc::unbounded_channel();
+        Ok(Session {
+            ws,
+            front: Frontend::new(),
+            wake: Wake::new(&ctx.models, ctx.wake_threshold)?,
+            announce: ctx.home.subscribe(),
+            ctx,
+            name: "speaker".into(),
+            phase: Phase::Idle,
+            listener: None,
+            heard_tx,
+            heard,
+            events_tx,
+            events,
+            reply: None,
+            next_id: 0,
+            last_speech: None,
+            recent: Recent::default(),
+        })
+    }
+
+    async fn run(&mut self) -> anyhow::Result<()> {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tokio::select! {
+                msg = self.ws.next() => match msg {
+                    Some(Ok(Message::Binary(b))) => self.on_audio(&b).await?,
+                    Some(Ok(Message::Text(t))) => self.on_message(&t).await?,
+                    Some(Ok(Message::Close(_))) | None => anyhow::bail!("closed"),
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Err(e.into()),
+                },
+                Some(h) = self.heard.recv() => self.on_heard(h).await?,
+                Some((id, ev)) = self.events.recv() => self.on_event(id, ev).await?,
+                a = self.announce.recv() => match a {
+                    Ok(Announce::Alarm(text)) => self.announce_alarm(text).await?,
+                    Ok(Announce::Volume(v)) => self.send_json(json!({"type": "volume", "value": v})).await?,
+                    Ok(Announce::Dump) => self.recent.dump(&self.ctx.data, &self.name),
+                    Err(_) => {}
+                },
+                _ = tick.tick() => self.on_tick().await?,
+            }
+        }
+    }
+
+    async fn on_audio(&mut self, chunk: &[u8]) -> anyhow::Result<()> {
+        let clean = self.front.process(chunk);
+        self.recent.push(chunk, &clean);
+        let woke = self.wake.feed(&clean)?;
+        if let Some(l) = &self.listener {
+            l.push(clean);
+        }
+        if woke {
+            tracing::info!(speaker = %self.name, "hey jarvis");
+            self.wake_up().await?;
+        }
+        Ok(())
+    }
+
+    /// The wake word or the talk button: stop whatever is playing and listen.
+    async fn wake_up(&mut self) -> anyhow::Result<()> {
+        self.stop_reply().await?;
+        self.play(audio::chime_wake()).await?;
+        if self.listener.is_none() {
+            self.listener = Some(Listener::open(&self.ctx.voice_url, self.heard_tx.clone()));
+        }
+        self.last_speech = None;
+        self.phase = Phase::Listening { until: Instant::now() + LISTEN_FOR };
+        Ok(())
+    }
+
+    async fn on_message(&mut self, text: &str) -> anyhow::Result<()> {
+        let v: Value = serde_json::from_str(text).unwrap_or_default();
+        match v["type"].as_str() {
+            Some("hello") => {
+                self.name = v["name"].as_str().unwrap_or("speaker").to_string();
+                tracing::info!(speaker = %self.name, "connected");
+            }
+            Some("playback") => {}
+            Some("button") if v["name"] == "talk" => {
+                tracing::info!(speaker = %self.name, "talk button");
+                self.wake_up().await?;
+            }
+            _ => tracing::warn!("unknown message: {text}"),
+        }
+        Ok(())
+    }
+
+    async fn on_heard(&mut self, heard: Heard) -> anyhow::Result<()> {
+        if self.listener.is_none() {
+            return Ok(()); // from a listener we already closed
+        }
+        match heard {
+            Heard::Partial(text) => {
+                self.last_speech = Some(Instant::now());
+                // Barge-in: real words over the reply stop it. One word may be echo or noise.
+                if self.reply.as_ref().is_some_and(|r| r.audio_started && r.said.is_some()) && substantial(&text) {
+                    tracing::info!(%text, "barge-in");
+                    self.interrupt().await?;
+                    self.phase = Phase::Listening { until: Instant::now() + LISTEN_FOR };
+                }
+            }
+            Heard::Final(text) => {
+                self.last_speech = None;
+                if text.is_empty() {
+                    return Ok(());
+                }
+                tracing::info!(speaker = %self.name, %text, "heard");
+                let mut said = text;
+                if let Some(r) = &self.reply
+                    && !r.audio_started
+                    && let Some(prev) = &r.said
+                {
+                    // They kept talking before the answer started: answer it all at once.
+                    said = format!("{prev} {said}");
+                    self.stop_reply().await?;
+                } else {
+                    self.interrupt().await?;
+                }
+                self.start_reply(said);
+            }
+        }
+        Ok(())
+    }
+
+    fn start_reply(&mut self, said: String) {
+        let id = self.next_reply_id();
+        let (text_tx, mut text_rx) = mpsc::unbounded_channel::<String>();
+        let (phrase_tx, phrase_rx) = mpsc::channel::<String>(32);
+        let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(64);
+        let events = self.events_tx.clone();
+        let brain = self.ctx.brain.clone();
+        let voice_url = self.ctx.voice_url.clone();
+        let question = said.clone();
+        let task = tokio::spawn(async move {
+            let think = async {
+                let outcome = brain.reply(&question, text_tx).await;
+                outcome.map(|o| o.end)
+            };
+            let split = async {
+                let mut phrases = Phrases::default();
+                while let Some(t) = text_rx.recv().await {
+                    let _ = events.send((id, Event::Text(t.clone())));
+                    for p in phrases.push(&t) {
+                        let _ = phrase_tx.send(p).await;
+                    }
+                }
+                if let Some(p) = phrases.finish() {
+                    let _ = phrase_tx.send(p).await;
+                }
+                drop(phrase_tx);
+            };
+            let speak = voice::speak(&voice_url, phrase_rx, audio_tx);
+            let forward = async {
+                while let Some(a) = audio_rx.recv().await {
+                    let _ = events.send((id, Event::Audio(a)));
+                }
+            };
+            let (end, _, spoken, _) = tokio::join!(think, split, speak, forward);
+            let ev = match (end, spoken) {
+                (Ok(end), Ok(())) => Event::Done { end },
+                (Err(e), _) | (_, Err(e)) => Event::Failed(format!("{e:#}")),
+            };
+            let _ = events.send((id, ev));
+        });
+        self.reply = Some(Reply {
+            id,
+            task,
+            said: Some(said),
+            spoken: String::new(),
+            audio_started: false,
+            done: None,
+            plays_until: Instant::now(),
+            started: Instant::now(),
+        });
+        self.phase = Phase::Replying;
+    }
+
+    async fn announce_alarm(&mut self, text: String) -> anyhow::Result<()> {
+        tracing::info!(%text, "alarm");
+        self.interrupt().await?;
+        self.play(audio::chime_alarm()).await?;
+        let id = self.next_reply_id();
+        let (phrase_tx, phrase_rx) = mpsc::channel(1);
+        let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(64);
+        let events = self.events_tx.clone();
+        let voice_url = self.ctx.voice_url.clone();
+        let task = tokio::spawn(async move {
+            let _ = phrase_tx.send(text).await;
+            drop(phrase_tx);
+            let forward = async {
+                while let Some(a) = audio_rx.recv().await {
+                    let _ = events.send((id, Event::Audio(a)));
+                }
+            };
+            let (spoken, _) = tokio::join!(voice::speak(&voice_url, phrase_rx, audio_tx), forward);
+            let _ = events.send((id, if let Err(e) = spoken { Event::Failed(format!("{e:#}")) } else { Event::Done { end: false } }));
+        });
+        self.reply = Some(Reply {
+            id,
+            task,
+            said: None,
+            spoken: String::new(),
+            audio_started: false,
+            done: None,
+            plays_until: Instant::now(),
+            started: Instant::now(),
+        });
+        self.phase = Phase::Replying;
+        Ok(())
+    }
+
+    async fn on_event(&mut self, id: u64, ev: Event) -> anyhow::Result<()> {
+        let Some(r) = self.reply.as_mut().filter(|r| r.id == id) else { return Ok(()) };
+        match ev {
+            Event::Text(t) => r.spoken.push_str(&t),
+            Event::Audio(pcm) => {
+                if !r.audio_started && r.said.is_some() {
+                    tracing::info!(ms = r.started.elapsed().as_millis() as u64, "first audio");
+                }
+                r.audio_started = true;
+                let now = Instant::now();
+                r.plays_until = r.plays_until.max(now) + Duration::from_secs_f64(pcm.len() as f64 / 2.0 / PLAY_RATE as f64);
+                self.ws.send(Message::Binary(pcm.into())).await?;
+            }
+            Event::Done { end } => {
+                tracing::info!(reply = %r.spoken.trim(), "replied");
+                r.done = Some(end);
+            }
+            Event::Failed(e) => {
+                tracing::warn!("reply failed: {e}");
+                r.done = Some(false);
+                if !r.audio_started {
+                    self.play(audio::chime_done()).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn on_tick(&mut self) -> anyhow::Result<()> {
+        let now = Instant::now();
+        let talking = self.last_speech.is_some_and(|t| now - t < SPEECH_HOLD);
+        if let Some(r) = &self.reply
+            && let Some(end) = r.done
+            && now > r.plays_until + Duration::from_millis(300)
+        {
+            let announcement = r.said.is_none();
+            self.reply = None;
+            if end || (announcement && self.listener.is_none()) {
+                self.end_conversation(false).await?;
+            } else {
+                if self.listener.is_none() {
+                    self.listener = Some(Listener::open(&self.ctx.voice_url, self.heard_tx.clone()));
+                }
+                self.phase = Phase::Listening { until: now + FOLLOW_UP_FOR };
+            }
+        }
+        if let Phase::Listening { until } = self.phase
+            && now > until
+            && !talking
+        {
+            self.end_conversation(true).await?;
+        }
+        Ok(())
+    }
+
+    async fn end_conversation(&mut self, chime: bool) -> anyhow::Result<()> {
+        self.listener = None;
+        self.phase = Phase::Idle;
+        if chime {
+            self.play(audio::chime_done()).await?;
+        }
+        tracing::info!(speaker = %self.name, "idle");
+        Ok(())
+    }
+
+    /// Stops the reply, recording what was said and spoken so the conversation stays true.
+    async fn interrupt(&mut self) -> anyhow::Result<()> {
+        if let Some(r) = &self.reply
+            && let Some(said) = &r.said
+            && r.done.is_none()
+        {
+            self.ctx.brain.interrupted(said, &r.spoken);
+        }
+        self.stop_reply().await
+    }
+
+    async fn stop_reply(&mut self) -> anyhow::Result<()> {
+        if let Some(r) = self.reply.take() {
+            r.task.abort();
+            if r.audio_started {
+                self.send_json(json!({"type": "stop"})).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn play(&mut self, pcm: Vec<u8>) -> anyhow::Result<()> {
+        self.ws.send(Message::Binary(pcm.into())).await?;
+        Ok(())
+    }
+
+    async fn send_json(&mut self, v: Value) -> anyhow::Result<()> {
+        self.ws.send(Message::Text(v.to_string().into())).await?;
+        Ok(())
+    }
+
+    fn next_reply_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+}
+
+/// Two or more words, or three or more Chinese characters.
+fn substantial(text: &str) -> bool {
+    let cjk = text.chars().filter(|c| ('\u{3400}'..='\u{9fff}').contains(c)).count();
+    cjk >= 3 || text.split_whitespace().count() >= 2
+}
+
+/// Splits streamed text into speakable phrases at sentence ends.
+#[derive(Default)]
+struct Phrases {
+    buf: String,
+}
+
+impl Phrases {
+    fn push(&mut self, t: &str) -> Vec<String> {
+        self.buf.push_str(t);
+        let mut out = Vec::new();
+        loop {
+            let cut = self.buf.char_indices().find_map(|(i, c)| {
+                let end = i + c.len_utf8();
+                let next = self.buf[end..].chars().next();
+                let boundary = match c {
+                    '\n' | '。' | '！' | '？' | '；' => true,
+                    '.' | '!' | '?' | ';' => next.is_some_and(char::is_whitespace),
+                    '，' | ',' => end > 80, // break up long run-on sentences
+                    _ => false,
+                };
+                boundary.then_some(end)
+            });
+            let Some(end) = cut else { break };
+            let phrase: String = self.buf.drain(..end).collect();
+            if let Some(p) = clean(&phrase) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        clean(&std::mem::take(&mut self.buf))
+    }
+}
+
+/// Drops markdown the model shouldn't have written anyway.
+fn clean(s: &str) -> Option<String> {
+    let s: String = s.chars().filter(|c| !matches!(c, '*' | '#' | '`' | '_')).collect();
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phrases_split_at_sentence_ends() {
+        let mut p = Phrases::default();
+        assert!(p.push("Hello there").is_empty());
+        assert_eq!(p.push(". How are"), vec!["Hello there."]);
+        assert_eq!(p.push(" you? 今天天气很好。明天"), vec!["How are you?", "今天天气很好。"]);
+        assert_eq!(p.push(" it's 3.5 degrees"), Vec::<String>::new());
+        assert_eq!(p.finish(), Some("明天 it's 3.5 degrees".into()));
+    }
+
+    #[test]
+    fn substantial_speech() {
+        assert!(!substantial("Okay"));
+        assert!(substantial("wait stop"));
+        assert!(!substantial("好的"));
+        assert!(substantial("等一下"));
+    }
+}
+
+/// The last 20 s of a speaker's audio, raw (mics, loopback) and cleaned, for tuning.
+#[derive(Default)]
+struct Recent {
+    raw: std::collections::VecDeque<u8>,
+    clean: std::collections::VecDeque<i16>,
+}
+
+impl Recent {
+    const SECS: usize = 20;
+
+    fn push(&mut self, raw: &[u8], clean: &[i16]) {
+        self.raw.extend(raw);
+        self.clean.extend(clean);
+        let (r, c) = (audio::MIC_RATE * 4 * Self::SECS, audio::MIC_RATE * Self::SECS);
+        while self.raw.len() > r {
+            self.raw.drain(..self.raw.len() - r);
+        }
+        while self.clean.len() > c {
+            self.clean.drain(..self.clean.len() - c);
+        }
+    }
+
+    fn dump(&self, dir: &std::path::Path, name: &str) {
+        let stamp = jiff::Timestamp::now().as_second();
+        let raw: Vec<u8> = self.raw.iter().copied().collect();
+        let clean: Vec<u8> = self.clean.iter().flat_map(|s| s.to_le_bytes()).collect();
+        for (suffix, channels, pcm) in [("raw", 2, raw), ("clean", 1, clean)] {
+            let path = dir.join(format!("{name}-{stamp}-{suffix}.wav"));
+            if let Err(e) = std::fs::write(&path, audio::wav(&pcm, audio::MIC_RATE as u32, channels)) {
+                tracing::warn!("dump {}: {e}", path.display());
+            } else {
+                tracing::info!("dumped {}", path.display());
+            }
+        }
+    }
+}

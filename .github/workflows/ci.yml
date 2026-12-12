@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Lint and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Wake word model hears "hey jarvis"
+        run: |
+          mkdir -p models
+          for m in melspectrogram embedding_model hey_jarvis_v0.1; do
+            curl -sSfL -o models/$m.onnx https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/$m.onnx
+          done
+          cargo test -p homevoice-server --locked -- --ignored --nocapture
+
+  speaker:
+    name: Speaker binary (armv7)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+      - uses: Swatinem/rust-cache@v2
+      - uses: mlugg/setup-zig@v2
+      - run: cargo install --locked cargo-zigbuild
+      - run: cargo zigbuild --release --locked -p homevoice-speaker --target armv7-unknown-linux-musleabihf
+      - run: file target/armv7-unknown-linux-musleabihf/release/homevoice-speaker
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homevoice-speaker-armv7
+          path: target/armv7-unknown-linux-musleabihf/release/homevoice-speaker
+
+  image:
+    name: Image smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t homevoice:ci .
+      - name: Starts, loads the wake models and answers /health
+        run: |
+          docker run -d --name hv -p 8795:8795 -e HOMEVOICE_TOKEN=t -e ANTHROPIC_API_KEY=k -e VOICE_URL=ws://127.0.0.1:1 homevoice:ci
+          for _ in $(seq 1 30); do curl -sf http://localhost:8795/health && break; sleep 1; done
+          curl -sf http://localhost:8795/health
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8795/speaker)" = 401 || { docker logs hv; exit 1; }
