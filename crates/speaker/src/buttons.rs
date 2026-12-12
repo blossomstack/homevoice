@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
@@ -18,6 +18,7 @@ pub enum Button {
 }
 
 const EV_KEY: u16 = 1;
+const TALK_DEBOUNCE: Duration = Duration::from_secs(2);
 const EVENT_SIZE: usize = 16; // struct input_event on 32-bit ARM: timeval (2 × u32), u16, u16, i32
 
 pub fn spawn(path: String, out: mpsc::UnboundedSender<Button>) {
@@ -26,6 +27,7 @@ pub fn spawn(path: String, out: mpsc::UnboundedSender<Button>) {
             match File::open(&path) {
                 Ok(mut f) => {
                     let mut ev = [0u8; EVENT_SIZE];
+                    let mut last_talk: Option<Instant> = None;
                     while f.read_exact(&mut ev).is_ok() {
                         let kind = u16::from_le_bytes([ev[8], ev[9]]);
                         let code = u16::from_le_bytes([ev[10], ev[11]]);
@@ -37,7 +39,14 @@ pub fn spawn(path: String, out: mpsc::UnboundedSender<Button>) {
                         let b = match code {
                             114 => Button::VolumeDown,
                             115 => Button::VolumeUp,
-                            _ => Button::Talk,
+                            _ => {
+                                // A burst of presses is one request, not six chimes.
+                                if last_talk.is_some_and(|t| t.elapsed() < TALK_DEBOUNCE) {
+                                    continue;
+                                }
+                                last_talk = Some(Instant::now());
+                                Button::Talk
+                            }
                         };
                         if out.send(b).is_err() {
                             return;
