@@ -60,7 +60,7 @@ impl Brain {
         let mut messages = self.recent();
         messages.push(json!({"role": "user", "content": format!("[{}] {said}", now())}));
         let system = self.system();
-        let tools = tools();
+        let tools = tools(self.claude.web_search());
         let mut end = false;
         for _ in 0..8 {
             let turn = self.claude.turn(&system, &tools, &messages, &text).await?;
@@ -164,7 +164,7 @@ fn now() -> String {
     jiff::Zoned::now().strftime("%A %-d %B %Y, %H:%M").to_string()
 }
 
-fn tools() -> Value {
+fn tools(web_search: Value) -> Value {
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({
             "name": name,
@@ -174,20 +174,34 @@ fn tools() -> Value {
         })
     };
     json!([
-        {"type": "web_search_20260209", "name": "web_search", "max_uses": 3},
-        tool("remember", "Save a lasting fact about the family for future conversations.",
-             json!({"note": {"type": "string", "description": "The fact, as one short sentence."}}), &["note"]),
-        tool("forget", "Remove remembered facts containing this text.",
-             json!({"text": {"type": "string"}}), &["text"]),
-        tool("set_timer", "Start a countdown timer; the speaker rings and announces it when done.",
-             json!({"seconds": {"type": "integer"}, "label": {"type": "string", "description": "Short name, e.g. pasta."}}), &["seconds", "label"]),
-        tool("cancel_timer", "Cancel the timer with this label (empty label cancels all).",
-             json!({"label": {"type": "string"}}), &["label"]),
+        web_search,
+        tool(
+            "remember",
+            "Save a lasting fact about the family for future conversations.",
+            json!({"note": {"type": "string", "description": "The fact, as one short sentence."}}),
+            &["note"]
+        ),
+        tool("forget", "Remove remembered facts containing this text.", json!({"text": {"type": "string"}}), &["text"]),
+        tool(
+            "set_timer",
+            "Start a countdown timer; the speaker rings and announces it when done.",
+            json!({"seconds": {"type": "integer"}, "label": {"type": "string", "description": "Short name, e.g. pasta."}}),
+            &["seconds", "label"]
+        ),
+        tool(
+            "cancel_timer",
+            "Cancel the timer with this label (empty label cancels all).",
+            json!({"label": {"type": "string"}}),
+            &["label"]
+        ),
         tool("list_timers", "List running timers and the time left.", json!({}), &[]),
-        tool("set_volume", "Set the speaker volume from 0 (silent) to 10 (loudest).",
-             json!({"level": {"type": "integer"}}), &["level"]),
-        tool("set_speaking_speed", "How fast you talk: 1.0 is normal, 0.8 slower, 1.1 faster (0.6-1.2).",
-             json!({"speed": {"type": "number"}}), &["speed"]),
+        tool("set_volume", "Set the speaker volume from 0 (silent) to 10 (loudest).", json!({"level": {"type": "integer"}}), &["level"]),
+        tool(
+            "set_speaking_speed",
+            "How fast you talk: 1.0 is normal, 0.8 slower, 1.1 faster (0.6-1.2).",
+            json!({"speed": {"type": "number"}}),
+            &["speed"]
+        ),
         tool("end_conversation", "Stop listening after your reply, when the person is done.", json!({}), &[]),
     ])
 }
