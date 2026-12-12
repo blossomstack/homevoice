@@ -17,8 +17,6 @@ const BETAS: &str = "server-side-fallback-2026-07-01";
 pub struct Claude {
     http: reqwest::Client,
     key: String,
-    model: String,
-    effort: String,
 }
 
 pub struct Turn {
@@ -26,41 +24,50 @@ pub struct Turn {
     pub stop_reason: String,
 }
 
+/// Haiku takes only the basic web search and no server-side refusal fallbacks.
+fn is_haiku(model: &str) -> bool {
+    model.starts_with("claude-haiku")
+}
+
+/// The web search tool `model` takes.
+pub fn web_search(model: &str) -> Value {
+    let kind = if is_haiku(model) { "web_search_20250305" } else { "web_search_20260209" };
+    json!({"type": kind, "name": "web_search", "max_uses": 3})
+}
+
 impl Claude {
-    pub fn new(key: String, model: String, effort: String) -> Self {
+    pub fn new(key: String) -> Self {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().expect("http client");
-        Claude { http, key, model, effort }
-    }
-
-    fn is_haiku(&self) -> bool {
-        self.model.starts_with("claude-haiku")
-    }
-
-    /// The web search tool this model takes: Haiku only has the basic version.
-    pub fn web_search(&self) -> Value {
-        let kind = if self.is_haiku() { "web_search_20250305" } else { "web_search_20260209" };
-        json!({"type": kind, "name": "web_search", "max_uses": 3})
+        Claude { http, key }
     }
 
     /// One request. Text deltas go to `text` as they stream; returns the whole turn.
-    pub async fn turn(&self, system: &str, tools: &Value, messages: &[Value], text: &mpsc::UnboundedSender<String>) -> Result<Turn> {
+    pub async fn turn(
+        &self,
+        model: &str,
+        effort: &str,
+        system: &str,
+        tools: &Value,
+        messages: &[Value],
+        text: &mpsc::UnboundedSender<String>,
+    ) -> Result<Turn> {
         let mut body = json!({
-            "model": self.model,
+            "model": model,
             "max_tokens": 8000,
             "stream": true,
             "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
             "tools": tools,
             "messages": messages,
-            "output_config": {"effort": self.effort},
+            "output_config": {"effort": effort},
         });
-        if !self.is_haiku() {
+        if !is_haiku(model) {
             body["fallbacks"] = json!("default"); // Haiku rejects server-side fallbacks
         }
         let mut attempt = 0;
         let resp = loop {
             attempt += 1;
             let mut req = self.http.post(URL).header("x-api-key", &self.key).header("anthropic-version", "2023-06-01");
-            if !self.is_haiku() {
+            if !is_haiku(model) {
                 req = req.header("anthropic-beta", BETAS);
             }
             let r = req.json(&body).send().await;

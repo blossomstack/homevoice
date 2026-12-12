@@ -1,0 +1,39 @@
+# Management API
+
+What the homevoice app uses to manage the server. Base URL: the server's public address (`HOMEVOICE_PUBLIC_URL`, at home `https://jarvis.lan.tthh.ca`). JSON in and out; errors are `{"error": "<code>", "message": "<text>"}`.
+
+## Pairing a phone
+
+There are no accounts. A phone pairs by a code that the speakers say out loud, so only someone in the home can pair.
+
+1. `POST /api/pair/start {"name": "Shawn's iPhone"}` → `{"pairing_id", "expires_in": 300}`. Every connected speaker says a 6-digit code twice. `409 no_speaker` when no speaker is connected; `429 busy` with 3 pairings already open.
+2. `POST /api/pair/finish {"pairing_id", "code": "482917"}` → `{"token", "device": {"id", "name", "created_at", "last_seen"}}`. `403 wrong_code` (5 tries), `410 expired`.
+
+Every other call sends `Authorization: Bearer <token>`; without a valid one: `401 unpaired` (the phone was removed: pair again). The server keeps only a hash of the token.
+
+## Calls
+
+| Call | Does |
+|---|---|
+| `GET /api/status` | `{"device", "speakers": [{"name", "connected_at", "state": "idle"\|"listening"\|"replying", "volume": 0-31}], "timers": [{"label", "seconds_left"}], "settings", "calendar"}` |
+| `PUT /api/settings` | Replaces the settings (send them all), returns what was saved after clamping: `{"speaking_speed": 0.6-1.2, "wake_threshold": 0.1-0.95, "model", "effort": "low"\|"medium"\|"high", "location", "default_volume": 0-31}` |
+| `POST /api/speakers/{name}/volume {"value": 0-31}` | `{name}` = a speaker, or `all` |
+| `POST /api/speakers/{name}/say {"text"}` | The speaker says it (≤ 500 characters) |
+| `POST /api/timers/cancel {"label"}` | Empty label cancels all → `{"cancelled", "timers"}` |
+| `GET /api/memory` | `[{"id", "text", "created_at"}]`: what Jarvis remembers |
+| `POST /api/memory {"text"}`, `PUT /api/memory/{id} {"text"}`, `DELETE /api/memory/{id}` | Edit it |
+| `GET /api/conversations?before=<id>&limit=<n>` | Newest first: `[{"id", "at", "speaker", "kind": "heard"\|"said"\|"quiet"\|"tool", "text"}]`. Kept 30 days. |
+| `DELETE /api/conversations` | Clears the log → `{"deleted"}` |
+| `GET /api/missed` | Wakes that heard no request: `[{"file", "raw", "speaker", "at"}]`, newest first |
+| `GET /api/missed/{file}` | The WAV (16 kHz). `DELETE` removes it and its raw twin. |
+| `GET /api/devices`, `DELETE /api/devices/{id}` | Paired phones |
+| `GET /api/calendar` | `{"configured": bool, "accounts": [{"id", "person", "email", "created_at"}]}` |
+| `POST /api/calendar/connect {"person": "Mom"}` | `{"url"}`: open it in a web sign-in sheet with callback scheme `homevoice`. Google returns to `/oauth/google/callback`, which ends at `homevoice://calendar?status=connected&email=…` or `?status=failed&message=…`. `503 not_configured` without a Google client on the server. |
+| `GET /api/calendar/events?days=7` | `{"events": [{"person", "calendar", "title", "start", "end", "all_day", "location"}], "problems": [..]}` |
+| `DELETE /api/calendar/{id}` | Disconnects an account |
+
+Times are Unix seconds unless noted; event `start`/`end` are RFC 3339 (or `YYYY-MM-DD` when `all_day`).
+
+## Google Calendar on the server
+
+Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` from a Google Cloud OAuth client of type "Web application" whose authorized redirect URI is `<HOMEVOICE_PUBLIC_URL>/oauth/google/callback`. Scopes asked for: `calendar.events` and `calendar.calendarlist.readonly`. Publish the consent screen ("In production"): in testing mode Google expires the tokens after 7 days.

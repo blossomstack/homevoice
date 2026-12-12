@@ -17,6 +17,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::audio::{self, Frontend, PLAY_RATE};
 use crate::brain::Brain;
 use crate::home::{Announce, Home};
+use crate::store::Store;
 use crate::voice::{self, Heard, Listener};
 use crate::wake::Wake;
 
@@ -33,9 +34,9 @@ pub struct Ctx {
     pub data: PathBuf,
     pub voice_url: String,
     pub models: PathBuf,
-    pub wake_threshold: f32,
     pub brain: Arc<Brain>,
     pub home: Arc<Home>,
+    pub store: Arc<Store>,
 }
 
 enum Phase {
@@ -70,6 +71,9 @@ pub async fn run(socket: WebSocket, ctx: Arc<Ctx>) {
     if let Err(e) = s.run().await {
         tracing::info!("speaker gone: {e:#}");
     }
+    if s.registered {
+        s.ctx.home.speaker_gone(&s.name);
+    }
 }
 
 struct Session {
@@ -97,6 +101,7 @@ struct Session {
     next_id: u64,
     last_speech: Option<Instant>,
     recent: Recent,
+    registered: bool,
 }
 
 impl Session {
@@ -106,8 +111,8 @@ impl Session {
         Ok(Session {
             ws,
             front: Frontend::new(),
-            wake: Wake::new(&ctx.models, ctx.wake_threshold, "clean")?,
-            wake_raw: Wake::new(&ctx.models, ctx.wake_threshold, "raw")?,
+            wake: Wake::new(&ctx.models, ctx.store.wake_threshold(), "clean")?,
+            wake_raw: Wake::new(&ctx.models, ctx.store.wake_threshold(), "raw")?,
             preroll: std::collections::VecDeque::with_capacity(PREROLL),
             last_said: None,
             last_wake: None,
@@ -125,6 +130,7 @@ impl Session {
             next_id: 0,
             last_speech: None,
             recent: Recent::default(),
+            registered: false,
         })
     }
 
@@ -142,8 +148,10 @@ impl Session {
                 Some(h) = self.heard.recv() => self.on_heard(h).await?,
                 Some((id, ev)) = self.events.recv() => self.on_event(id, ev).await?,
                 a = self.announce.recv() => match a {
-                    Ok(Announce::Alarm(text)) => self.announce_alarm(text).await?,
-                    Ok(Announce::Volume(v)) => self.send_json(json!({"type": "volume", "value": v})).await?,
+                    Ok(a) if !a.is_for(&self.name) => {}
+                    Ok(Announce::Alarm(text)) => self.announce(text, Some(audio::chime_alarm())).await?,
+                    Ok(Announce::Say { text, .. }) => self.announce(text, None).await?,
+                    Ok(Announce::Volume { value, .. }) => self.send_json(json!({"type": "volume", "value": value})).await?,
                     Ok(Announce::Dump) => self.recent.dump(&self.ctx.data, &self.name, usize::MAX),
                     Err(_) => {}
                 },
@@ -155,6 +163,9 @@ impl Session {
     async fn on_audio(&mut self, chunk: &[u8]) -> anyhow::Result<()> {
         let clean = self.front.process(chunk);
         self.recent.push(chunk, &clean);
+        let threshold = self.ctx.store.wake_threshold();
+        self.wake.set_threshold(threshold);
+        self.wake_raw.set_threshold(threshold);
         let mut woke = self.wake.feed(&clean)?;
         let raw: Vec<i16> = chunk.as_chunks::<4>().0.iter().map(|f| i16::from_le_bytes([f[0], f[1]])).collect();
         if self.reply.is_none() {
@@ -185,7 +196,7 @@ impl Session {
         }
         self.last_speech = None;
         self.heard_since_wake = false;
-        self.phase = Phase::Listening { until: Instant::now() + LISTEN_FOR };
+        self.set_phase(Phase::Listening { until: Instant::now() + LISTEN_FOR });
         Ok(())
     }
 
@@ -194,6 +205,10 @@ impl Session {
         match v["type"].as_str() {
             Some("hello") => {
                 self.name = v["name"].as_str().unwrap_or("speaker").to_string();
+                let volume = self.ctx.store.settings().default_volume;
+                self.ctx.home.speaker_connected(&self.name, volume);
+                self.registered = true;
+                self.send_json(json!({"type": "volume", "value": volume})).await?;
                 tracing::info!(speaker = %self.name, "connected");
             }
             Some("playback") => {}
@@ -220,7 +235,7 @@ impl Session {
                 if self.reply.as_ref().is_some_and(|r| r.audio_started && r.said.is_some()) && substantial(&text) {
                     tracing::info!(%text, "barge-in");
                     self.interrupt().await?;
-                    self.phase = Phase::Listening { until: Instant::now() + LISTEN_FOR };
+                    self.set_phase(Phase::Listening { until: Instant::now() + LISTEN_FOR });
                 }
             }
             Heard::Final(text) => {
@@ -236,11 +251,12 @@ impl Session {
                     // Only "Hey Jarvis" (the pre-roll, or a pause after the name): keep listening.
                     tracing::info!(speaker = %self.name, %text, "only the wake phrase");
                     if let Phase::Listening { .. } = self.phase {
-                        self.phase = Phase::Listening { until: Instant::now() + LISTEN_FOR };
+                        self.set_phase(Phase::Listening { until: Instant::now() + LISTEN_FOR });
                     }
                     return Ok(());
                 };
                 tracing::info!(speaker = %self.name, %text, "heard");
+                self.ctx.store.log(&self.name, "heard", &text);
                 self.heard_since_wake = true;
                 let mut said = request;
                 if let Some(r) = &self.reply
@@ -267,11 +283,12 @@ impl Session {
         let events = self.events_tx.clone();
         let brain = self.ctx.brain.clone();
         let voice_url = self.ctx.voice_url.clone();
-        let speed = self.ctx.home.speed();
+        let speed = self.ctx.store.settings().speaking_speed as f32;
         let question = said.clone();
+        let speaker = self.name.clone();
         let task = tokio::spawn(async move {
             let think = async {
-                let outcome = brain.reply(&question, text_tx).await;
+                let outcome = brain.reply(&speaker, &question, text_tx).await;
                 outcome.map(|o| o.end)
             };
             let split = async {
@@ -315,19 +332,22 @@ impl Session {
             plays_until: Instant::now(),
             started: Instant::now(),
         });
-        self.phase = Phase::Replying;
+        self.set_phase(Phase::Replying);
     }
 
-    async fn announce_alarm(&mut self, text: String) -> anyhow::Result<()> {
-        tracing::info!(%text, "alarm");
+    /// Says `text` (after `chime`, if any), stopping whatever was playing.
+    async fn announce(&mut self, text: String, chime: Option<Vec<u8>>) -> anyhow::Result<()> {
+        tracing::info!(chars = text.chars().count(), "announcement"); // not the text: pairing codes go this way
         self.interrupt().await?;
-        self.play(audio::chime_alarm()).await?;
+        if let Some(c) = chime {
+            self.play(c).await?;
+        }
         let id = self.next_reply_id();
         let (phrase_tx, phrase_rx) = mpsc::channel(1);
         let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(64);
         let events = self.events_tx.clone();
         let voice_url = self.ctx.voice_url.clone();
-        let speed = self.ctx.home.speed();
+        let speed = self.ctx.store.settings().speaking_speed as f32;
         let task = tokio::spawn(async move {
             let _ = phrase_tx.send(text).await;
             drop(phrase_tx);
@@ -354,7 +374,7 @@ impl Session {
             plays_until: Instant::now(),
             started: Instant::now(),
         });
-        self.phase = Phase::Replying;
+        self.set_phase(Phase::Replying);
         Ok(())
     }
 
@@ -375,8 +395,13 @@ impl Session {
             Event::Done { end } => {
                 if r.spoken.trim() == SILENT {
                     tracing::info!("not meant for Jarvis, stayed quiet");
+                    self.ctx.store.log(&self.name, "quiet", "");
                 } else {
                     tracing::info!(reply = %r.spoken.trim(), "replied");
+                    // Announcements (timers, pairing codes, "say") aren't conversation.
+                    if r.said.is_some() && !r.spoken.trim().is_empty() {
+                        self.ctx.store.log(&self.name, "said", r.spoken.trim());
+                    }
                 }
                 r.done = Some(end);
             }
@@ -407,7 +432,7 @@ impl Session {
                 if self.listener.is_none() {
                     self.listener = Some(Listener::open(&self.ctx.voice_url, self.heard_tx.clone()));
                 }
-                self.phase = Phase::Listening { until: now + FOLLOW_UP_FOR };
+                self.set_phase(Phase::Listening { until: now + FOLLOW_UP_FOR });
             }
         }
         if let Phase::Listening { until } = self.phase
@@ -427,7 +452,7 @@ impl Session {
             self.heard_since_wake = true;
         }
         self.listener = None;
-        self.phase = Phase::Idle;
+        self.set_phase(Phase::Idle);
         if chime {
             self.play(audio::chime_done()).await?;
         }
@@ -474,6 +499,16 @@ impl Session {
         let playing = self.reply.as_ref().filter(|r| r.audio_started).map(|r| r.spoken.as_str());
         let recent = self.last_said.as_ref().filter(|(_, at)| now - *at < ECHO_TAIL).map(|(t, _)| t.as_str());
         [playing, recent].into_iter().flatten().any(|said| echo_of(heard, said))
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        let state = match phase {
+            Phase::Idle => "idle",
+            Phase::Listening { .. } => "listening",
+            Phase::Replying => "replying",
+        };
+        self.phase = phase;
+        self.ctx.home.speaker_state(&self.name, state);
     }
 
     fn next_reply_id(&mut self) -> u64 {

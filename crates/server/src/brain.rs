@@ -1,6 +1,5 @@
 //! Jarvis: the conversation with Claude, its tools, and what it remembers about the family.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,8 +7,10 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::claude::Claude;
+use crate::claude::{self, Claude};
+use crate::google::Google;
 use crate::home::Home;
+use crate::store::Store;
 
 /// A conversation idle this long starts fresh next time.
 const FORGET_AFTER: Duration = Duration::from_secs(30 * 60);
@@ -30,11 +31,13 @@ Before a web search or anything slow, say a few words first, such as \"Let me ch
 Use remember to keep lasting facts the family tells you or asks you to remember (names, where they live, preferences), and forget to drop them. What you remember so far:
 ";
 
+const CALENDAR_PROMPT: &str = "\n\nThe family's Google calendars are connected: use calendar_events for questions about plans and schedules, and add_calendar_event when someone asks you to put something on a calendar. Before adding, make sure you know what, when, and whose calendar; ask if that's unclear. Connected calendars:";
+
 pub struct Brain {
     claude: Claude,
     home: Arc<Home>,
-    memory: PathBuf,
-    location: Option<String>,
+    store: Arc<Store>,
+    google: Option<Arc<Google>>,
     history: Mutex<History>,
 }
 
@@ -50,20 +53,21 @@ pub struct Outcome {
 }
 
 impl Brain {
-    pub fn new(claude: Claude, home: Arc<Home>, memory: PathBuf, location: Option<String>) -> Self {
-        Brain { claude, home, memory, location, history: Mutex::default() }
+    pub fn new(claude: Claude, home: Arc<Home>, store: Arc<Store>, google: Option<Arc<Google>>) -> Self {
+        Brain { claude, home, store, google, history: Mutex::default() }
     }
 
     /// Answers `said`, streaming the reply's text to `text`. The conversation is only
     /// recorded when the reply completes; see `interrupted` for one that was cut off.
-    pub async fn reply(&self, said: &str, text: mpsc::UnboundedSender<String>) -> Result<Outcome> {
+    pub async fn reply(&self, speaker: &str, said: &str, text: mpsc::UnboundedSender<String>) -> Result<Outcome> {
+        let settings = self.store.settings();
         let mut messages = self.recent();
         messages.push(json!({"role": "user", "content": format!("[{}] {said}", now())}));
         let system = self.system();
-        let tools = tools(self.claude.web_search());
+        let tools = self.tools(&settings.model);
         let mut end = false;
         for _ in 0..8 {
-            let turn = self.claude.turn(&system, &tools, &messages, &text).await?;
+            let turn = self.claude.turn(&settings.model, &settings.effort, &system, &tools, &messages, &text).await?;
             let _ = text.send("\n".into()); // a phrase boundary between turns
             messages.push(json!({"role": "assistant", "content": turn.content}));
             match turn.stop_reason.as_str() {
@@ -73,11 +77,12 @@ impl Brain {
                     for block in turn.content.iter().filter(|b| b["type"] == "tool_use") {
                         let name = block["name"].as_str().unwrap_or("");
                         end |= name == "end_conversation";
-                        let (content, is_error) = match self.run_tool(name, &block["input"]) {
+                        let (content, is_error) = match self.run_tool(name, &block["input"]).await {
                             Ok(s) => (s, false),
                             Err(e) => (e, true),
                         };
                         tracing::info!(tool = name, input = %block["input"], %content, "tool");
+                        self.store.log(speaker, "tool", &format!("{name} {} → {content}", block["input"]));
                         results.push(json!({"type": "tool_result", "tool_use_id": block["id"], "content": content, "is_error": is_error}));
                     }
                     messages.push(json!({"role": "user", "content": results}));
@@ -120,43 +125,103 @@ impl Brain {
     }
 
     fn system(&self) -> String {
-        let memory = std::fs::read_to_string(&self.memory).unwrap_or_default();
-        let mut s = format!("{PROMPT}{}", if memory.trim().is_empty() { "(nothing yet)" } else { memory.trim() });
-        if let Some(l) = &self.location {
-            s.push_str(&format!("\n\nThe home is in {l}."));
+        let notes = self.store.notes().unwrap_or_default();
+        let memory = if notes.is_empty() {
+            "(nothing yet)".to_string()
+        } else {
+            notes.iter().map(|n| format!("- {}", n.text)).collect::<Vec<_>>().join("\n")
+        };
+        let mut s = format!("{PROMPT}{memory}");
+        let location = self.store.settings().location;
+        if !location.trim().is_empty() {
+            s.push_str(&format!("\n\nThe home is in {location}."));
+        }
+        let calendars = self.store.calendars().unwrap_or_default();
+        if self.google.is_some() && !calendars.is_empty() {
+            s.push_str(CALENDAR_PROMPT);
+            for c in &calendars {
+                s.push_str(&format!("\n- {} ({})", c.person, c.email));
+            }
         }
         s
     }
 
-    fn run_tool(&self, name: &str, input: &Value) -> Result<String, String> {
+    async fn run_tool(&self, name: &str, input: &Value) -> Result<String, String> {
         let str_arg = |k: &str| input[k].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or(format!("missing {k}"));
+        let e = |e: anyhow::Error| format!("{e:#}");
         match name {
             "remember" => {
-                let note = str_arg("note")?;
-                let mut m = std::fs::read_to_string(&self.memory).unwrap_or_default();
-                m.push_str(&format!("- {}\n", note.replace('\n', " ")));
-                std::fs::write(&self.memory, m).map_err(|e| e.to_string())?;
+                self.store.add_note(str_arg("note")?).map_err(e)?;
                 Ok("Remembered.".into())
             }
-            "forget" => {
-                let what = str_arg("text")?.to_lowercase();
-                let m = std::fs::read_to_string(&self.memory).unwrap_or_default();
-                let kept: Vec<&str> = m.lines().filter(|l| !l.to_lowercase().contains(&what)).collect();
-                let removed = m.lines().count() - kept.len();
-                std::fs::write(&self.memory, kept.iter().map(|l| format!("{l}\n")).collect::<String>()).map_err(|e| e.to_string())?;
-                Ok(format!("Forgot {removed} note(s)."))
-            }
+            "forget" => Ok(format!("Forgot {} note(s).", self.store.forget(str_arg("text")?).map_err(e)?)),
             "set_timer" => {
                 let secs = input["seconds"].as_u64().filter(|s| (1..=86_400).contains(s)).ok_or("seconds must be 1-86400")?;
                 Ok(self.home.set_timer(secs, input["label"].as_str().unwrap_or("").trim().to_string()))
             }
-            "cancel_timer" => Ok(self.home.cancel_timer(input["label"].as_str().unwrap_or("").trim())),
+            "cancel_timer" => Ok(format!("Cancelled {} timer(s).", self.home.cancel_timer(input["label"].as_str().unwrap_or("").trim()))),
             "list_timers" => Ok(self.home.list_timers()),
             "set_volume" => Ok(self.home.set_volume(input["level"].as_i64().ok_or("missing level")?)),
-            "set_speaking_speed" => Ok(self.home.set_speed(input["speed"].as_f64().ok_or("missing speed")?)),
+            "set_speaking_speed" => {
+                let speed = input["speed"].as_f64().ok_or("missing speed")?;
+                let s = self.store.update_settings(|s| s.speaking_speed = speed).map_err(e)?;
+                Ok(format!("Speaking speed set to {:.2}, from your next reply.", s.speaking_speed))
+            }
+            "calendar_events" => {
+                let google = self.google.as_ref().ok_or("Google Calendar isn't set up")?;
+                let tz = jiff::tz::TimeZone::system();
+                let today = jiff::Zoned::now().date();
+                let from = match input["from"].as_str() {
+                    Some(d) => d.parse::<jiff::civil::Date>().map_err(|_| "from must be YYYY-MM-DD")?,
+                    None => today,
+                };
+                let days = input["days"].as_i64().unwrap_or(7).clamp(1, 31);
+                let start = from.to_zoned(tz.clone()).map_err(|x| x.to_string())?;
+                let end = (from + jiff::Span::new().days(days)).to_zoned(tz).map_err(|x| x.to_string())?;
+                let (events, problems) = google.events(&start.timestamp().to_string(), &end.timestamp().to_string()).await.map_err(e)?;
+                let mut out: Vec<String> = events
+                    .iter()
+                    .map(|ev| {
+                        let when = if ev.all_day {
+                            format!("{} (all day)", ev.start)
+                        } else {
+                            format!("{} to {}", local(&ev.start), local(&ev.end))
+                        };
+                        let place = ev.location.as_deref().map(|l| format!(" at {l}")).unwrap_or_default();
+                        format!("{when}: {}{place} [{}'s calendar \"{}\"]", ev.title, ev.person, ev.calendar)
+                    })
+                    .collect();
+                if out.is_empty() {
+                    out.push("No events.".into());
+                }
+                for p in problems {
+                    out.push(format!("Could not read {p}"));
+                }
+                Ok(out.join("\n"))
+            }
+            "add_calendar_event" => {
+                let google = self.google.as_ref().ok_or("Google Calendar isn't set up")?;
+                let title = str_arg("title")?;
+                let start = str_arg("start")?;
+                let end = match input["end"].as_str().filter(|s| !s.trim().is_empty()) {
+                    Some(end) => end.trim().to_string(),
+                    None => default_end(start).ok_or("start must be YYYY-MM-DD or YYYY-MM-DDTHH:MM")?,
+                };
+                let tz = jiff::tz::TimeZone::system();
+                let zone = tz.iana_name().unwrap_or("UTC").to_string();
+                google.add_event(input["person"].as_str().unwrap_or(""), title, start, &end, &zone).await.map_err(e)
+            }
             "end_conversation" => Ok("Ending after your reply.".into()),
             _ => Err(format!("unknown tool {name}")),
         }
+    }
+
+    fn tools(&self, model: &str) -> Value {
+        let mut tools = tools(claude::web_search(model));
+        if self.google.is_some() && !self.store.calendars().unwrap_or_default().is_empty() {
+            tools.as_array_mut().unwrap().extend(calendar_tools());
+        }
+        tools
     }
 }
 
@@ -164,15 +229,36 @@ fn now() -> String {
     jiff::Zoned::now().strftime("%A %-d %B %Y, %H:%M").to_string()
 }
 
+/// An RFC 3339 time as local "Saturday 14 Dec 15:00".
+fn local(rfc3339: &str) -> String {
+    match rfc3339.parse::<jiff::Timestamp>() {
+        Ok(t) => t.to_zoned(jiff::tz::TimeZone::system()).strftime("%A %-d %b %H:%M").to_string(),
+        Err(_) => rfc3339.to_string(),
+    }
+}
+
+/// One hour after a timed start, or the next day for an all-day one.
+fn default_end(start: &str) -> Option<String> {
+    // jiff reads "2026-12-14T15:00" as a date too, so only a bare date is all-day.
+    if start.len() == 10
+        && let Ok(d) = start.parse::<jiff::civil::Date>()
+    {
+        return Some((d + jiff::Span::new().days(1)).to_string());
+    }
+    let t = start.get(..16)?.parse::<jiff::civil::DateTime>().ok()?;
+    Some((t + jiff::Span::new().hours(1)).strftime("%Y-%m-%dT%H:%M").to_string())
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "eager_input_streaming": true,
+        "input_schema": {"type": "object", "properties": properties, "required": required},
+    })
+}
+
 fn tools(web_search: Value) -> Value {
-    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
-        json!({
-            "name": name,
-            "description": description,
-            "eager_input_streaming": true,
-            "input_schema": {"type": "object", "properties": properties, "required": required},
-        })
-    };
     json!([
         web_search,
         tool(
@@ -204,4 +290,42 @@ fn tools(web_search: Value) -> Value {
         ),
         tool("end_conversation", "Stop listening after your reply, when the person is done.", json!({}), &[]),
     ])
+}
+
+fn calendar_tools() -> Vec<Value> {
+    vec![
+        tool(
+            "calendar_events",
+            "The family's calendar events (everyone's connected Google calendars), soonest first.",
+            json!({
+                "from": {"type": "string", "description": "First day, YYYY-MM-DD; default today."},
+                "days": {"type": "integer", "description": "How many days from `from` (1-31); default 7."},
+            }),
+            &[],
+        ),
+        tool(
+            "add_calendar_event",
+            "Add an event to someone's Google calendar.",
+            json!({
+                "title": {"type": "string"},
+                "start": {"type": "string", "description": "Local time YYYY-MM-DDTHH:MM, or YYYY-MM-DD for all day."},
+                "end": {"type": "string", "description": "Same format as start; default one hour later (or one day for all day)."},
+                "person": {"type": "string", "description": "Whose calendar, as listed in the system prompt; default the first."},
+            }),
+            &["title", "start"],
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_end_defaults() {
+        assert_eq!(default_end("2026-12-14T15:00").as_deref(), Some("2026-12-14T16:00"));
+        assert_eq!(default_end("2026-12-31T23:30").as_deref(), Some("2027-01-01T00:30"));
+        assert_eq!(default_end("2026-12-14").as_deref(), Some("2026-12-15"));
+        assert_eq!(default_end("tomorrow"), None);
+    }
 }
