@@ -144,7 +144,9 @@ mod tests {
     #[ignore]
     fn hears_hey_jarvis() {
         let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-        let wav = std::fs::read(std::env::var("WAKE_WAV").unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/hey_jarvis.wav").into())).unwrap();
+        let wav =
+            std::fs::read(std::env::var("WAKE_WAV").unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/hey_jarvis.wav").into()))
+                .unwrap();
         let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
         let mut pcm: Vec<i16> = vec![0; 16000];
         pcm.extend(wav[data..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
@@ -175,7 +177,9 @@ mod frontend_tests {
     #[ignore]
     fn score_after_frontend() {
         let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-        let wav = std::fs::read(std::env::var("WAKE_WAV").unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/hey_jarvis.wav").into())).unwrap();
+        let wav =
+            std::fs::read(std::env::var("WAKE_WAV").unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/hey_jarvis.wav").into()))
+                .unwrap();
         let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
         let mut pcm: Vec<i16> = vec![0; 32000];
         pcm.extend(wav[data..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
