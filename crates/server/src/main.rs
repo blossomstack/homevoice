@@ -1,11 +1,14 @@
 //! homevoice server: the family's voice assistant "Jarvis", for speakers on the LAN.
 //! See PROTOCOL.md (speaker ↔ server) and README.md.
 
+mod api;
 mod audio;
 mod brain;
 mod claude;
+mod google;
 mod home;
 mod session;
+mod store;
 mod voice;
 mod wake;
 
@@ -39,25 +42,40 @@ async fn main() -> Result<()> {
 
     let data = std::path::PathBuf::from(env_or("HOMEVOICE_DATA", "/data"));
     std::fs::create_dir_all(&data).context("creating the data dir")?;
-    let claude = claude::Claude::new(env("ANTHROPIC_API_KEY")?, env_or("CLAUDE_MODEL", "claude-opus-5-5"), env_or("CLAUDE_EFFORT", "low"));
-    let home = Arc::new(home::Home::new(env_or("SPEAKING_SPEED", "0.9").parse().context("SPEAKING_SPEED")?));
-    let brain = Arc::new(brain::Brain::new(claude, home.clone(), data.join("memory.md"), std::env::var("HOMEVOICE_LOCATION").ok()));
+    // The environment only seeds settings on first start; after that the app owns them.
+    let d = store::Settings::default();
+    let seed = store::Settings {
+        speaking_speed: env_or("SPEAKING_SPEED", &d.speaking_speed.to_string()).parse().context("SPEAKING_SPEED")?,
+        wake_threshold: env_or("WAKE_THRESHOLD", &d.wake_threshold.to_string()).parse().context("WAKE_THRESHOLD")?,
+        model: env_or("CLAUDE_MODEL", &d.model),
+        effort: env_or("CLAUDE_EFFORT", &d.effort),
+        location: env_or("HOMEVOICE_LOCATION", ""),
+        default_volume: d.default_volume,
+    };
+    let store = Arc::new(store::Store::open(&data.join("homevoice.db"), seed, &data.join("memory.md"))?);
+    let public_url = env_or("HOMEVOICE_PUBLIC_URL", "http://localhost:8795");
+    let google = google::Google::new(store.clone(), &public_url).map(Arc::new);
+    tracing::info!(calendar = google.is_some(), "Google Calendar");
+    let home = Arc::new(home::Home::new());
+    let brain = Arc::new(brain::Brain::new(claude::Claude::new(env("ANTHROPIC_API_KEY")?), home.clone(), store.clone(), google.clone()));
     let ctx = Arc::new(session::Ctx {
         data: data.clone(),
         voice_url: env("VOICE_URL")?,
         models: env_or("HOMEVOICE_MODELS", "/models").into(),
-        wake_threshold: env_or("WAKE_THRESHOLD", "0.35").parse().context("WAKE_THRESHOLD")?,
         brain,
-        home,
+        home: home.clone(),
+        store: store.clone(),
     });
-    wake::Wake::new(&ctx.models, ctx.wake_threshold, "check").context("wake word models")?; // fail at start, not on connect
+    wake::Wake::new(&ctx.models, store.wake_threshold(), "check").context("wake word models")?; // fail at start, not on connect
     let app = Arc::new(App { token: env("HOMEVOICE_TOKEN")?, ctx });
+    let api = api::Api::new(store, home, google, data);
 
     let router = Router::new()
         .route("/health", get(|| async { "ok\n" }))
         .route("/speaker", get(speaker))
         .route("/debug/dump", axum::routing::post(dump))
-        .with_state(app);
+        .with_state(app)
+        .merge(api::router(api));
     let addr = env_or("HOMEVOICE_LISTEN", "0.0.0.0:8795");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("listening on {addr}");

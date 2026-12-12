@@ -73,6 +73,10 @@ impl Wake {
         })
     }
 
+    pub fn set_threshold(&mut self, threshold: f32) {
+        self.threshold = threshold;
+    }
+
     /// Feeds 16 kHz audio; true when "hey jarvis" was just said.
     pub fn feed(&mut self, pcm: &[i16]) -> Result<bool> {
         self.pending.extend_from_slice(pcm);

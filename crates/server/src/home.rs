@@ -1,18 +1,37 @@
-//! Household services the assistant can use: timers and the speakers' volume.
-//! Speakers subscribe to announcements (a timer going off, a volume change).
+//! The household: connected speakers, timers, and announcements to the speakers (a timer
+//! going off, a volume change, something to say, like a pairing code).
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use serde::Serialize;
 use tokio::sync::broadcast;
 
 #[derive(Clone, Debug)]
 pub enum Announce {
     Alarm(String),
-    Volume(i32),
+    /// Line-out volume 0-31; `None` = every speaker.
+    Volume {
+        speaker: Option<String>,
+        value: i32,
+    },
+    /// Say this aloud; `None` = every speaker.
+    Say {
+        speaker: Option<String>,
+        text: String,
+    },
     /// Write each speaker's recent audio to the data dir, for tuning.
     Dump,
+}
+
+impl Announce {
+    pub fn is_for(&self, name: &str) -> bool {
+        match self {
+            Announce::Volume { speaker, .. } | Announce::Say { speaker, .. } => speaker.as_deref().is_none_or(|s| s == name),
+            _ => true,
+        }
+    }
 }
 
 struct Timer {
@@ -21,35 +40,74 @@ struct Timer {
     task: tokio::task::AbortHandle,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct Speaker {
+    pub name: String,
+    pub connected_at: i64,
+    /// idle | listening | replying
+    pub state: String,
+    /// The line-out volume the server last set (0-31).
+    pub volume: i32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TimerInfo {
+    pub label: String,
+    pub seconds_left: i64,
+}
+
 pub struct Home {
     tx: broadcast::Sender<Announce>,
     timers: Mutex<Vec<Timer>>,
-    speed: AtomicU32, // f32 bits: how fast Jarvis talks, 1.0 = the voice's own pace
+    speakers: Mutex<BTreeMap<String, Speaker>>,
 }
 
 impl Home {
-    pub fn new(speed: f32) -> Self {
-        Home { tx: broadcast::channel(16).0, timers: Mutex::new(Vec::new()), speed: AtomicU32::new(speed.to_bits()) }
+    pub fn new() -> Self {
+        Home { tx: broadcast::channel(16).0, timers: Mutex::default(), speakers: Mutex::default() }
     }
 
-    pub fn speed(&self) -> f32 {
-        f32::from_bits(self.speed.load(Ordering::Relaxed))
+    pub fn subscribe(&self) -> broadcast::Receiver<Announce> {
+        self.tx.subscribe()
     }
 
-    /// 0.6-1.2; applies from the next thing said.
-    pub fn set_speed(&self, speed: f64) -> String {
-        let speed = speed.clamp(0.6, 1.2) as f32;
-        self.speed.store(speed.to_bits(), Ordering::Relaxed);
-        format!("Speaking speed set to {speed:.2}, from your next reply.")
+    pub fn announce(&self, a: Announce) {
+        if let Announce::Volume { speaker, value } = &a {
+            for s in self.speakers.lock().unwrap().values_mut() {
+                if speaker.as_deref().is_none_or(|n| n == s.name) {
+                    s.volume = *value;
+                }
+            }
+        }
+        let _ = self.tx.send(a);
     }
 
     pub fn dump(&self) {
         let _ = self.tx.send(Announce::Dump);
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<Announce> {
-        self.tx.subscribe()
+    // Speakers report themselves here so the app can list them.
+
+    pub fn speaker_connected(&self, name: &str, volume: i32) {
+        let s = Speaker { name: name.into(), connected_at: jiff::Timestamp::now().as_second(), state: "idle".into(), volume };
+        self.speakers.lock().unwrap().insert(name.into(), s);
     }
+
+    pub fn speaker_state(&self, name: &str, state: &str) {
+        if let Some(s) = self.speakers.lock().unwrap().get_mut(name) {
+            s.state = state.into();
+        }
+    }
+
+    pub fn speaker_gone(&self, name: &str) {
+        self.speakers.lock().unwrap().remove(name);
+    }
+
+    pub fn speakers(&self) -> Vec<Speaker> {
+        self.speakers.lock().unwrap().values().cloned().collect()
+    }
+
+    // Timers.
 
     pub fn set_timer(self: &std::sync::Arc<Self>, seconds: u64, label: String) -> String {
         let home = self.clone();
@@ -65,7 +123,8 @@ impl Home {
         format!("Timer '{label}' set for {seconds} seconds.")
     }
 
-    pub fn cancel_timer(&self, label: &str) -> String {
+    /// Cancels the timers with this label (all when empty); how many.
+    pub fn cancel_timer(&self, label: &str) -> usize {
         let mut timers = self.timers.lock().unwrap();
         let before = timers.len();
         timers.retain(|t| {
@@ -75,22 +134,31 @@ impl Home {
             }
             !hit
         });
-        format!("Cancelled {} timer(s).", before - timers.len())
+        before - timers.len()
+    }
+
+    pub fn timers(&self) -> Vec<TimerInfo> {
+        let now = jiff::Timestamp::now();
+        self.timers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| TimerInfo { label: t.label.clone(), seconds_left: (t.ends - now).get_seconds().max(0) })
+            .collect()
     }
 
     pub fn list_timers(&self) -> String {
-        let now = jiff::Timestamp::now();
-        let timers = self.timers.lock().unwrap();
+        let timers = self.timers();
         if timers.is_empty() {
             return "No timers running.".into();
         }
-        timers.iter().map(|t| format!("'{}': {} seconds left", t.label, (t.ends - now).get_seconds().max(0))).collect::<Vec<_>>().join("; ")
+        timers.iter().map(|t| format!("'{}': {} seconds left", t.label, t.seconds_left)).collect::<Vec<_>>().join("; ")
     }
 
-    /// 0-10, mapped onto the LX01's line-out range (0-31).
+    /// 0-10 on every speaker, mapped onto the LX01's line-out range (0-31).
     pub fn set_volume(&self, level: i64) -> String {
         let level = level.clamp(0, 10);
-        let _ = self.tx.send(Announce::Volume((level * 31 / 10) as i32));
+        self.announce(Announce::Volume { speaker: None, value: (level * 31 / 10) as i32 });
         format!("Volume set to {level}.")
     }
 }
