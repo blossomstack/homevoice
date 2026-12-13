@@ -11,7 +11,7 @@ use tokio::sync::broadcast;
 #[derive(Clone, Debug)]
 pub enum Announce {
     Alarm(String),
-    /// Line-out volume 0-31; `None` = every speaker.
+    /// Volume 0-31; `None` = every speaker.
     Volume {
         speaker: Option<String>,
         value: i32,
@@ -66,7 +66,7 @@ pub struct Speaker {
     pub connected_at: i64,
     /// idle | listening | replying
     pub state: String,
-    /// The line-out volume the server last set (0-31).
+    /// The volume the server last set (0-31).
     pub volume: i32,
     /// Microphones off, as the speaker reports it.
     pub muted: bool,
@@ -183,7 +183,7 @@ impl Home {
         timers.iter().map(|t| format!("'{}': {} seconds left", t.label, t.seconds_left)).collect::<Vec<_>>().join("; ")
     }
 
-    /// 0-10 on every speaker, mapped onto the LX01's line-out range (0-31).
+    /// 0-10 on every speaker, mapped onto the speaker's 0-31.
     pub fn set_volume(&self, level: i64) -> String {
         let level = level.clamp(0, 10);
         self.announce(Announce::Volume { speaker: None, value: (level * 31 / 10) as i32 });

@@ -45,5 +45,5 @@ Build from the stock image, not from an earlier homevoice image: `build.sh` refu
 ## Audio facts the client relies on
 
 - Mics: card 1 (`hw:1,0`, AC108), 8 TDM slots of S24_LE in 32-bit containers, left-justified. Four slots are the mics, the next one is the speaker's output (loopback), three are unused. Which slot comes first changes every time the device is opened; the client finds the mics as the loudest four consecutive slots.
-- Playback: ALSA `default` (softvol → Xiaomi's EQ → dmix at 48 kHz). Loudness is card 0's `lineout volume` (0-31); at 0 the speaker is silent. The softvol control `mysoftvol` boots at 160/255, about -37 dB, which made even full line-out too quiet; the client sets it to 255 (0 dB) at start.
+- Playback: ALSA `default` (softvol → Xiaomi's EQ → dmix at 48 kHz). Loudness is card 0's `headphone volume` (0-63, 1 dB a step; the amplifier hangs off the headphone output); `lineout volume` changes nothing audible (measured 2026-12-13). The softvol control `mysoftvol` boots at 160/255, about -37 dB, which made even full line-out too quiet; the client sets it to 255 (0 dB) at start.
 - Buttons (`/dev/input/event1`): 114 volume down, 115 volume up, 139 the play/mic button.

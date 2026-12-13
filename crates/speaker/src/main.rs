@@ -28,14 +28,20 @@ struct Args {
     name: String,
 }
 
-/// The line-out level (0-31), changed by the buttons and by the server.
+/// The volume (0-31, the protocol's scale), changed by the buttons and by the server.
+///
+/// The LX01's amplifier hangs off the codec's headphone output: `headphone volume`
+/// (0-63, 1 dB a step) is what changes loudness; `lineout volume` does nothing
+/// (measured 2026-12-13: beeps at lineout 9 and 27 reached the mics at the same level).
+/// 1-31 map to 25-55 dB steps (Xiaomi left it at 54); 0 is silent.
 struct Volume(Cell<i32>);
 
 impl Volume {
     fn set(&self, v: i32) {
         let v = v.clamp(0, 31);
         self.0.set(v);
-        if let Err(e) = Command::new("amixer").args(["-q", "-c", "0", "cset", "name=lineout volume", &v.to_string()]).status() {
+        let hw = if v == 0 { 0 } else { 24 + v };
+        if let Err(e) = Command::new("amixer").args(["-q", "-c", "0", "cset", "name=headphone volume", &hw.to_string()]).status() {
             log::warn!("volume: {e}");
         }
     }
