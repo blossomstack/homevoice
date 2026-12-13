@@ -15,6 +15,8 @@ mod summary;
 mod voice;
 mod voicetest;
 mod wake;
+#[cfg(test)]
+mod wake_eval;
 
 use std::sync::Arc;
 
