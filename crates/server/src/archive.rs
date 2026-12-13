@@ -29,6 +29,29 @@ pub struct Clip {
     pub pcm: Vec<i16>,
     /// What Potato said around then: a transcript that is mostly this is its own echo.
     pub echo_ref: Option<String>,
+    /// Every channel, from `lead` samples before the utterance, when Potato was talking
+    /// then: the utterance is beamformed away from the speaker's own cone before it's
+    /// transcribed (talking over Potato only gets through that way, docs/listening.md).
+    pub raw: Option<Raw>,
+}
+
+pub struct Raw {
+    pub pcm: Vec<u8>,
+    pub channels: usize,
+    pub layout: crate::audio::Layout,
+    pub lead: usize,
+}
+
+impl Raw {
+    /// The utterance (`len` samples after the lead): beamformed with the lead as the
+    /// noise (mostly Potato's voice), then echo-cancelled and cleaned.
+    fn beamformed(&self, len: usize) -> Vec<i16> {
+        let ch = crate::audio::Channels::split(&self.pcm, self.channels, &self.layout);
+        let edge = MIC_RATE / 10;
+        let beam = crate::beam::mvdr(&ch.mics, edge..self.lead.saturating_sub(edge));
+        let out = crate::audio::Frontend::new().process(&beam, &ch.loopback);
+        out.get(self.lead..(self.lead + len).min(out.len())).map(<[i16]>::to_vec).unwrap_or_default()
+    }
 }
 
 pub struct Archive {
@@ -86,6 +109,10 @@ pub fn now_ms() -> i64 {
 impl Worker {
     async fn keep(&self, clip: Clip) -> Result<()> {
         let end_ms = clip.start_ms + (clip.pcm.len() * 1000 / MIC_RATE) as i64;
+        let clip = match clip.raw.as_ref().map(|r| r.beamformed(clip.pcm.len())) {
+            Some(pcm) if pcm.len() > MIC_RATE / 4 => Clip { pcm, raw: None, ..clip },
+            _ => clip,
+        };
         let day = jiff::Timestamp::from_millisecond(clip.start_ms)?.to_zoned(jiff::tz::TimeZone::system()).date().to_string();
         let rel = format!("audio/{day}/{}-{}.opus", sanitize(&clip.speaker), clip.start_ms);
         let path = self.data.join(&rel);

@@ -27,6 +27,9 @@ const SPEECH_HOLD: Duration = Duration::from_millis(1500); // partials this rece
 // The wake word fires a moment after "小土豆" ends, so a request said in the same breath
 // has already started: the listener gets this much audio from before the wake.
 const PREROLL: usize = audio::MIC_RATE * 3 / 2;
+// Talking over Potato: the time before an utterance the beamformer learns Potato's
+// voice from.
+const BEAM_LEAD: Duration = Duration::from_millis(2500);
 // A wake found in a transcript only counts if the sentence ended this recently.
 const HEARD_WAKE_WITHIN: Duration = Duration::from_secs(15);
 // The speaker answers pings; silence this long means the connection is dead (a speaker
@@ -233,7 +236,8 @@ impl Session {
         if self.ctx.store.settings().archive {
             for (start_ms, pcm) in self.segmenter.feed(&clean) {
                 let echo_ref = self.echo_text();
-                self.ctx.archive.add(crate::archive::Clip { speaker: self.name.clone(), start_ms, pcm, echo_ref });
+                let raw = self.raw_if_talking_over(start_ms);
+                self.ctx.archive.add(crate::archive::Clip { speaker: self.name.clone(), start_ms, pcm, echo_ref, raw });
             }
         }
         if woke && self.last_wake.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
@@ -251,8 +255,14 @@ impl Session {
         let woke_then = self.last_wake_ms >= start_ms - 1000 && self.last_wake_ms <= end_ms + 1000;
         // Transcribed late (the recognizer was catching up): too old to answer now.
         let stale = crate::archive::now_ms() - end_ms > HEARD_WAKE_WITHIN.as_millis() as i64;
-        if self.muted || stale || woke_then || self.reply.is_some() || matches!(self.phase, Phase::Listening { .. }) {
+        if self.muted || stale || woke_then || matches!(self.phase, Phase::Listening { .. }) {
             return Ok(());
+        }
+        if self.reply.is_some() {
+            // "小土豆，先别说了" over a reply: the transcript (beamformed away from the
+            // speaker, its echo already filtered out) is how that gets through.
+            tracing::info!(speaker = %self.name, "barge-in from the transcript");
+            self.interrupt().await?;
         }
         tracing::info!(speaker = %self.name, %text, "wake word from the transcript");
         self.last_wake_ms = crate::archive::now_ms();
@@ -268,6 +278,24 @@ impl Session {
             }
             None => self.wake_up().await,
         }
+    }
+
+    /// All channels from `BEAM_LEAD` before `start_ms` until now, if Potato was playing in
+    /// that time and the speaker sends its mics separately.
+    fn raw_if_talking_over(&self, start_ms: i64) -> Option<crate::archive::Raw> {
+        let back_ms = (crate::archive::now_ms() - start_ms).max(0) as u64 + BEAM_LEAD.as_millis() as u64;
+        let window_start = Instant::now().checked_sub(Duration::from_millis(back_ms))?;
+        if self.channels < 3 || self.sound_until < window_start {
+            return None;
+        }
+        let frames = back_ms as usize * audio::MIC_RATE / 1000;
+        let pcm = self.recent.tail(frames, self.channels)?;
+        Some(crate::archive::Raw {
+            pcm,
+            channels: self.channels,
+            layout: self.layout.layout.clone(),
+            lead: BEAM_LEAD.as_millis() as usize * audio::MIC_RATE / 1000,
+        })
     }
 
     /// What Potato is saying now, or said in the last moments: the echo reference.
@@ -856,6 +884,12 @@ impl Recent {
         while self.clean.len() > c {
             self.clean.drain(..self.clean.len() - c);
         }
+    }
+
+    /// The last `frames` frames of every channel, or None if fewer are kept.
+    fn tail(&self, frames: usize, channels: usize) -> Option<Vec<u8>> {
+        let bytes = frames * channels * 2;
+        (channels == self.channels && self.raw.len() >= bytes).then(|| self.raw.iter().skip(self.raw.len() - bytes).copied().collect())
     }
 
     /// Writes the recent audio into `dir`, unless `dir` already holds `keep` recordings.
