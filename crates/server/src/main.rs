@@ -17,6 +17,7 @@ mod voicetest;
 mod wake;
 #[cfg(test)]
 mod wake_eval;
+mod wake_model;
 
 use std::sync::Arc;
 
@@ -76,6 +77,12 @@ async fn main() -> Result<()> {
     let summaries = summary::Summarizer::start(store.clone(), claude::Claude::new(env("ANTHROPIC_API_KEY")?));
     archive::Segmenter::new(&models).context("voice detection model")?; // fail at start, not on connect
     let spotter = wake::Spotter::load(&models).context("wake word model")?;
+    // Our own wake-word model, when one has been trained: shadow only for now.
+    let wake_model = match data.join("models/wake.onnx") {
+        p if p.exists() => Some(wake_model::WakeModel::load(&p).context("wake model")?),
+        _ => None,
+    };
+    tracing::info!(own_model = wake_model.is_some(), "wake word");
     let tests = voicetest::VoiceTests::new(&data, asr, spotter.clone(), store.clone(), home.clone());
     let ctx = Arc::new(session::Ctx {
         data: data.clone(),
@@ -86,6 +93,7 @@ async fn main() -> Result<()> {
         store: store.clone(),
         archive,
         tests: tests.clone(),
+        wake_model,
         models,
     });
     let app = Arc::new(App { token: env("HOMEVOICE_TOKEN")?, ctx });
