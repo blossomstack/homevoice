@@ -111,6 +111,10 @@ struct Session {
     muted: bool,
     /// Channels per audio frame: the mics, then the loopback (PROTOCOL.md).
     channels: usize,
+    /// Which channels really are the mics and the loopback.
+    layout: audio::LayoutFinder,
+    /// When the last sound sent to the speaker finishes playing.
+    sound_until: Instant,
 }
 
 impl Session {
@@ -144,6 +148,8 @@ impl Session {
             registered: false,
             muted: false,
             channels: 2,
+            layout: audio::LayoutFinder::new(2),
+            sound_until: Instant::now(),
         })
     }
 
@@ -180,11 +186,18 @@ impl Session {
         if self.muted {
             return Ok(()); // the speaker sends nothing while muted; a stray chunk is dropped too
         }
-        let ch = audio::Channels::split(chunk, self.channels);
+        if self.reply.is_none() && Instant::now() > self.sound_until + Duration::from_secs(1) {
+            if let Some(l) = self.layout.feed(chunk) {
+                tracing::warn!(speaker = %self.name, mics = ?l.mics, loopback = ?l.loopback, "channel layout changed");
+            }
+        } else {
+            self.layout.interrupt();
+        }
+        let ch = audio::Channels::split(chunk, self.channels, &self.layout.layout);
         let raw = ch.mix();
         let clean = self.front.process(&raw, &ch.loopback);
         self.recent.push(chunk, self.channels, &clean);
-        if self.ctx.tests.feed(&self.name, chunk, self.channels) {
+        if self.ctx.tests.feed(&self.name, chunk, self.channels, &self.layout.layout) {
             return Ok(()); // someone reading the voice test's script: not for Potato, not for the transcript
         }
         let threshold = self.ctx.store.wake_threshold();
@@ -271,6 +284,7 @@ impl Session {
                 self.name = v["name"].as_str().unwrap_or("speaker").to_string();
                 self.muted = v["muted"].as_bool().unwrap_or(false);
                 self.channels = v["channels"].as_u64().map_or(2, |c| c.clamp(2, 8) as usize);
+                self.layout = audio::LayoutFinder::new(self.channels);
                 let volume = self.ctx.store.settings().default_volume;
                 self.ctx.home.speaker_connected(&self.name, volume, self.muted);
                 self.registered = true;
@@ -473,6 +487,7 @@ impl Session {
                 r.audio_started = true;
                 let now = Instant::now();
                 r.plays_until = r.plays_until.max(now) + Duration::from_secs_f64(pcm.len() as f64 / 2.0 / PLAY_RATE as f64);
+                self.sound_until = self.sound_until.max(r.plays_until);
                 self.ws.send(Message::Binary(pcm.into())).await?;
             }
             Event::Done { end } => {
@@ -572,6 +587,8 @@ impl Session {
     }
 
     async fn play(&mut self, pcm: Vec<u8>) -> anyhow::Result<()> {
+        let now = Instant::now();
+        self.sound_until = self.sound_until.max(now) + Duration::from_secs_f64(pcm.len() as f64 / 2.0 / PLAY_RATE as f64);
         self.ws.send(Message::Binary(pcm.into())).await?;
         Ok(())
     }

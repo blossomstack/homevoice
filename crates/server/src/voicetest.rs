@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::audio::{Channels, Frontend, MIC_RATE, wav};
+use crate::audio::{Channels, Frontend, Layout, MIC_RATE, wav};
 use crate::home::{Announce, Home};
 use crate::store::Store;
 use crate::wake::{Spotter, Wake};
@@ -83,6 +83,8 @@ pub struct Line {
 pub struct Take {
     pub seconds: f64,
     pub channels: usize,
+    /// Which channels were the mics and the loopback while it recorded.
+    pub layout: Layout,
     /// The room before reading, the reading's loud parts, and the loudest sample (dBFS).
     pub noise_db: f64,
     pub speech_db: f64,
@@ -161,6 +163,7 @@ struct Recording {
     test: String,
     n: usize,
     channels: usize,
+    layout: Layout,
     pcm: Vec<u8>,
 }
 
@@ -193,11 +196,12 @@ impl VoiceTests {
 
     /// Called with every chunk a speaker sends; true while a take is recording it (the
     /// session then neither wakes nor keeps a transcript: it's someone reading a script).
-    pub fn feed(&self, speaker: &str, chunk: &[u8], channels: usize) -> bool {
+    pub fn feed(&self, speaker: &str, chunk: &[u8], channels: usize, layout: &Layout) -> bool {
         let mut recording = self.recording.lock().unwrap();
         let Some(r) = recording.get_mut(speaker) else { return false };
-        if r.channels != channels {
+        if r.channels != channels || r.layout != *layout {
             r.channels = channels;
+            r.layout = layout.clone();
             r.pcm.clear();
         }
         if r.pcm.len() >= MAX_TAKE.as_secs() as usize * MIC_RATE * 2 * channels {
@@ -264,7 +268,10 @@ impl VoiceTests {
     pub fn start(&self, id: &str, n: usize) -> Result<()> {
         let test = self.get(id)?;
         let line = test.lines.get(n).ok_or_else(|| anyhow!("no line {n}"))?;
-        self.recording.lock().unwrap().insert(test.speaker.clone(), Recording { test: id.into(), n, channels: 0, pcm: Vec::new() });
+        self.recording
+            .lock()
+            .unwrap()
+            .insert(test.speaker.clone(), Recording { test: id.into(), n, channels: 0, layout: Layout::assumed(2), pcm: Vec::new() });
         if line.echo {
             self.home.announce(Announce::Say { speaker: Some(test.speaker.clone()), text: ECHO.into() });
         }
@@ -288,7 +295,7 @@ impl VoiceTests {
         if r.pcm.is_empty() {
             bail!("nothing was recorded: is the speaker's microphone on?");
         }
-        let take = measure(&Channels::split(&r.pcm, r.channels), r.channels, line.wait);
+        let take = measure(&Channels::split(&r.pcm, r.channels, &r.layout), r.channels, r.layout, line.wait);
         std::fs::write(self.path(id)?.join(format!("take-{n}.wav")), wav(&r.pcm, MIC_RATE as u32, r.channels as u16))?;
         self.update(id, |t| {
             t.takes.insert(n, take.clone());
@@ -330,6 +337,7 @@ impl VoiceTests {
     pub fn audio(&self, id: &str, n: usize, variant: &str) -> Result<Vec<u8>> {
         let test = self.get(id)?;
         let line = test.lines.get(n).ok_or_else(|| anyhow!("no line {n}"))?;
+        let take = test.takes.get(&n).ok_or_else(|| anyhow!("that line wasn't recorded"))?;
         let (pcm, channels) = read_wav(&std::fs::read(self.path(id)?.join(format!("take-{n}.wav"))).context("that line wasn't recorded")?)?;
         if variant == "raw" {
             return Ok(wav(&pcm, MIC_RATE as u32, channels as u16));
@@ -337,7 +345,7 @@ impl VoiceTests {
         if !VARIANTS.iter().any(|(v, _)| *v == variant) {
             bail!("no variant {variant}");
         }
-        let out = process(variant, &Channels::split(&pcm, channels), line.wait);
+        let out = process(variant, &Channels::split(&pcm, channels, &take.layout), line.wait);
         Ok(wav(&out.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>(), MIC_RATE as u32, 1))
     }
 
@@ -345,10 +353,10 @@ impl VoiceTests {
         let asr = self.asr.as_deref().ok_or_else(|| anyhow!("no recognizer"))?;
         let threshold = self.store.wake_threshold();
         let mut takes = Vec::new();
-        for &n in test.takes.keys() {
+        for (&n, take) in &test.takes {
             let line = &test.lines[n];
             let (pcm, channels) = read_wav(&std::fs::read(self.path(&test.id)?.join(format!("take-{n}.wav")))?)?;
-            let ch = Channels::split(&pcm, channels);
+            let ch = Channels::split(&pcm, channels, &take.layout);
             let mut heard = Vec::new();
             for (variant, _) in VARIANTS {
                 let out = process(variant, &ch, line.wait);
@@ -441,7 +449,7 @@ fn process(variant: &str, ch: &Channels, wait: f64) -> Vec<i16> {
     }
 }
 
-fn measure(ch: &Channels, channels: usize, wait: f64) -> Take {
+fn measure(ch: &Channels, channels: usize, layout: Layout, wait: f64) -> Take {
     let mix = ch.mix();
     let db = |x: &[i16]| {
         let p = x.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / x.len().max(1) as f64;
@@ -457,6 +465,7 @@ fn measure(ch: &Channels, channels: usize, wait: f64) -> Take {
     Take {
         seconds: mix.len() as f64 / MIC_RATE as f64,
         channels,
+        layout,
         noise_db,
         speech_db,
         peak_db: 20.0 * (peak.max(1) as f64 / 32768.0).log10(),
@@ -543,7 +552,7 @@ mod tests {
                 pcm.extend_from_slice(&(if c < 4 { v } else { 0 }).to_le_bytes());
             }
         }
-        let t = measure(&Channels::split(&pcm, channels), channels, WAIT);
+        let t = measure(&Channels::split(&pcm, channels, &Layout::assumed(channels)), channels, Layout::assumed(channels), WAIT);
         assert!((t.seconds - 3.0).abs() < 1e-9);
         assert!(t.noise_db < -55.0 && t.speech_db > -16.0, "{t:?}");
         assert!(!t.clipped);

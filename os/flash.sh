@@ -30,6 +30,21 @@ got=$(q "head -c $size /dev/by-name/rootfs$new | md5sum" | cut -d' ' -f1)
 [ "$got" = "$want" ] || { echo "rootfs$new readback mismatch ($got != $want)" >&2; exit 1; }
 echo "rootfs$new written and verified"
 
+# Never boot a slot we can't get back into: the SSH keys live in the read-only rootfs,
+# and losing them means someone has to open the speaker. Check the bytes just written,
+# on the speaker, for the very key this script logs in with, and for dropbear itself.
+# Fails closed: nothing below (kernel copy, slot switch, reboot) runs.
+keyfile=$(ssh -G "$host" | awk '$1 == "identityfile" {print $2; exit}' | sed "s|^~|$HOME|")
+blob=$(awk '{print $2}' "$keyfile.pub" 2>/dev/null)
+[ -n "$blob" ] || { echo "can't read $keyfile.pub to check the image's SSH keys" >&2; exit 1; }
+check=$(q "mkdir -p /tmp/hvcheck && mount -t squashfs -o ro /dev/by-name/rootfs$new /tmp/hvcheck && \
+	{ grep -c '$blob' /tmp/hvcheck/etc/dropbear/authorized_keys; ls /tmp/hvcheck/etc/rc.d/ | grep -c dropbear; }; \
+	umount /tmp/hvcheck" | tr '\n' ' ')
+case $check in
+	[1-9]*\ [1-9]*) echo "rootfs$new has this machine's SSH key and starts dropbear" ;;
+	*) echo "REFUSING to switch slots: rootfs$new lacks $keyfile.pub or dropbear (check: '$check')" >&2; exit 1 ;;
+esac
+
 q "dd if=/dev/by-name/kernel$cur of=/dev/by-name/kernel$new bs=64k 2>/dev/null && sync"
 k1=$(q "md5sum /dev/by-name/kernel$cur" | cut -d' ' -f1)
 k2=$(q "md5sum /dev/by-name/kernel$new" | cut -d' ' -f1)
@@ -48,5 +63,5 @@ for _ in $(seq 1 30); do
 	fi
 	sleep 5
 done
-echo "no ssh after 3 minutes; a slot that fails to boot is retried, then the bootloader falls back" >&2
+echo "no ssh after 3 minutes. Check the homevoice server log for the speaker connecting: if it did, the slot booted and SSH itself is the problem; if not, a slot that fails to boot is retried, then the bootloader falls back" >&2
 exit 1

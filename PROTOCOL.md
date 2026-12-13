@@ -5,7 +5,7 @@ A wrong token gets `401` before the upgrade. The speaker reconnects on its own (
 
 ## Speaker → server
 
-- **Binary:** 100 ms of audio, sent continuously: PCM16 little-endian, 16 kHz, `channels` interleaved (from `hello`; the LX01 sends 5). The last channel is the speaker's own output (the loopback the server cancels as echo); the others are the mics, in a fixed order, which the server mixes or beamforms. All come from the same capture frame, so they are already time-aligned.
+- **Binary:** 100 ms of audio, sent continuously: PCM16 little-endian, 16 kHz, `channels` interleaved (from `hello`; the LX01 sends 5). The last channel is the speaker's own output (the loopback the server cancels as echo); the others are the mics, in a fixed order, which the server mixes or beamforms. All come from the same capture frame, so they are already time-aligned. The server double-checks which channels are mics while nothing plays (mics correlate with each other, unused slots and a silent loopback don't) and follows the hardware order: the loopback is the channel after the last mic.
 - **Text (JSON):**
 
 | Message | When |
