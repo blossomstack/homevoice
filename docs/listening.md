@@ -13,7 +13,7 @@ Living document for the next stage of homevoice: rename to **Potato** with the w
 | 5 | Summaries (hourly, daily) by the LAN Qwen4 model, so household talk never leaves the house; Claude Haiku as fallback | todo |
 | 6 | App: a "Today" view (summary + searchable transcript) | todo |
 | 7 | Mute: the play/mic button toggles recording and listening off; the speaker says so, and the app shows it (and can toggle it) | todo |
-| 8 | Better models: homelab GPU, a better voice detector, better microphone capture on the speaker | researching |
+| 8 | Better models: homelab GPU, a better voice detector, better microphone capture on the speaker | researched (below); capture tuning needs real recordings |
 
 Live conversations keep using the Mac mini voice server (streaming captions, barge-in). Transcription for the archive moves to homelab.
 
@@ -56,3 +56,57 @@ Opus at 16 kbps ≈ 7 MB per hour of audio.
 | Transcripts | < 0.5 MB | < 0.2 GB |
 
 Off-site copy on Cloudflare R2: $0.015 per GB-month (~$0.25/month in the first year of speech-only audio). Summaries by Claude Haiku would cost ~$0.20/month; by the LAN Qwen4, nothing.
+
+## Research, 2026-12-13: homelab GPU, voice detection, the speaker's mics
+
+### The homelab GPU works through Vulkan
+
+ROCm doesn't support the Vega 11 (gfx902), but Mesa's RADV Vulkan driver does: `AMD Radeon Vega 11 Graphics (RADV RAVEN)`, 2 GB carve-out plus 3 GB shared, fp16, no int8 dot products or matrix cores. Containers get it with `--device /dev/dri`. whisper.cpp and llama.cpp both run on it with `-DGGML_VULKAN=1` (the build needs `glslc`, `glslang-tools`, `spirv-headers`). No custom kernels were needed: llama.cpp already supports Qwen3-ASR (`tools/mtmd/models/qwen3a.cpp`, GGUFs `ggml-org/Qwen3-ASR-0.6B-GGUF`, `-1.7B-GGUF`).
+
+Same test set as above; "speed" is GPU wall time as a share of real time, model kept loaded (llama-server); the CPU stays free.
+
+| Model on the GPU | Speed, household audio | Speed, clips | CER zh | CER en | CER mixed | 小土豆 clean | far + noisy |
+|---|---|---|---|---|---|---|---|
+| Whisper large-v3-turbo q5_0 (whisper.cpp, its own VAD) | 11% | – | 0.6% | 0.0% | 10.7% | 5/5 | 0/5 |
+| **Qwen3-ASR 0.6B Q8** (llama-server) | **8%** | 15% | 0.0% | 0.0% | 12.5% | 5/5 | 1/5 |
+| Qwen3-ASR 1.7B Q8 (llama-server) | 18% | 33% | 0.0% | 0.0% | 12.5% | 5/5 | 0/5 |
+
+- A 4-second utterance takes ~1.2 s with Qwen3-ASR 0.6B, so the archive keeps up within a second or two of each utterance.
+- The synthetic set is saturated: these three can't be separated on it. Real recordings decide between 0.6B and 1.7B (1.7B is the better model on public benchmarks and still fits in real time).
+- No false wakes on either Qwen3 or Whisper.
+
+### Voice detection
+
+Labelled 30-minute mix: the test utterances at 0, -10 and -20 dB over fan noise, dish clatter, music-like chords and room hiss (11.5 min of speech, 234 utterances). Scored per sample against where speech really is.
+
+| Detector | Speech caught | Non-speech flagged | Utterances missed | CPU |
+|---|---|---|---|---|
+| Silero v4 | 71.0% | 6.1% | 42 / 234 | 0.75% |
+| **Silero v5** | 85.9% | **3.0%** | 6 / 234 | 0.61% |
+| TEN VAD | 85.1% | 6.8% | 14 / 234 | 0.68% |
+| Silero v5, threshold 0.4 | 88.6% | 3.4% | 5 / 234 | |
+| **Silero v5, threshold 0.3** | **90.3%** | 3.9% | 5 / 234 | |
+| Silero v5, threshold 0.2 | 91.8% | 4.7% | 5 / 234 | |
+
+For the archive, use Silero v5 at 0.3 (a missed utterance is worse than transcribing a little noise). The first benchmark above used the older `silero_vad.onnx`. FireRed VAD exists in sherpa-onnx releases but this Python build has no config for it; not tested.
+
+### The speaker's microphones
+
+- Two AC108 ADC chips on I2C bus 1 (`MicArray_0` at 0x3b, `MicArray_1` at 0x35), 4 channels each; 4 are microphones, 1 is the speaker loopback, 3 unused.
+- The driver exposes no ALSA gain controls, but registers are reachable through `/sys/bus/i2c/devices/1-00{3b,35}/ac108_debug/ac108` (write `0xRRNN` to read NN registers from RR, `0x1RRVV` to write VV to RR; results in `dmesg`).
+- Current settings: digital volume 0x70-0x73 = 0xA0 (0 dB); analog PGA 0x90-0x93 = 0x2E (gain field = 23 dB of a 0-31 dB range; the loopback channel 0x32 = 25 dB).
+- The room-noise floor (-72 dBFS on the mixed mics) is far above the ADC's own noise, so more PGA gain mostly raises the noise with the voice; +4 to +6 dB is still worth trying for far talkers as long as nothing clips when the speaker plays loudly.
+
+Capture improvements, most promising first; all need real recordings to judge:
+
+1. **Feed transcription the echo-cancelled audio without noise suppression.** WebRTC's noise suppressor and AGC are tuned for human listeners; speech models usually do better on the linear echo-cancelled signal.
+2. **Beamform the four mics** instead of averaging them (averaging is a beam pointed straight up). Delay-and-sum steered by GCC-PHAT direction finding, or MVDR, typically gains 3-6 dB against room noise with four mics. This means sending the 4 mic channels + loopback separately (5 × 16 kHz × 16 bit = 160 KB/s on the LAN).
+3. **Keep 24-bit samples to the server** (the client cuts to 16 bits); minor, since the noise floor sits far above 16-bit quantization.
+4. **A short calibration recording:** the app shows sentences to read at a few spots in the room while the speaker records all raw channels. That gives the real-room test set every decision above is waiting for.
+
+### Recommendation, revised
+
+- Wake word 小土豆: the keyword spotter on the CPU (2.7% of a core, 0.42 s), plus a second chance from the transcript of each utterance.
+- Voice detection: Silero v5 at 0.3.
+- Archive transcription: Qwen3-ASR on the homelab GPU through llama-server (0.6B now; 1.7B if real recordings show it is better). CPU left free.
+- Capture: send the raw channels, beamform on the server, transcribe the echo-cancelled signal; tune with a calibration recording.
