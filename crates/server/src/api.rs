@@ -204,7 +204,7 @@ async fn put_settings(State(api): State<Arc<Api>>, headers: HeaderMap, Json(body
 
 #[derive(Deserialize)]
 struct Volume {
-    /// 0-31, the speaker's line-out range.
+    /// 0-31, the speaker's volume scale.
     value: i32,
 }
 

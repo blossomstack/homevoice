@@ -23,7 +23,7 @@ A wrong token gets `401` before the upgrade. The speaker reconnects on its own (
 | Message | Meaning |
 |---|---|
 | `{"type": "stop"}` | Drop everything queued and stop playing at once (the person spoke over the reply). |
-| `{"type": "volume", "value": 0-31}` | Set the speaker's line-out volume. |
+| `{"type": "volume", "value": 0-31}` | Set the speaker's volume (the LX01 maps it onto its headphone-output amplifier, 1 dB a step). |
 | `{"type": "mute", "muted": bool}` | Turn the microphones off or on; the speaker answers with `muted`. |
 
 Everything else (wake word, listening, replies, timers) is the server's business; the speaker only streams and plays.
