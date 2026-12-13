@@ -86,7 +86,7 @@ impl LayoutFinder {
         }
         let c = self.channels;
         for frame in chunk.chunks_exact(2 * c) {
-            let x: Vec<f64> = frame.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f64).collect();
+            let x: Vec<f64> = frame.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f64).collect();
             for i in 0..c {
                 self.sum[i] += x[i];
                 self.squares[i] += x[i] * x[i];
