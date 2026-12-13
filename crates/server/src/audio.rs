@@ -7,20 +7,150 @@ pub const MIC_RATE: usize = 16_000;
 pub const PLAY_RATE: usize = 24_000;
 const FRAME: usize = MIC_RATE / 100; // WebRTC processing works on 10 ms frames
 
-/// One chunk from the speaker split into its channels: the mics (one or four) and the
-/// loopback of its own output, which is always the last channel.
+/// Which of a speaker's channels are mics and which is the loopback of its output.
+///
+/// The LX01's AC108 slots run 4 mics, the loopback, 3 unused. A speaker that locks onto
+/// the wrong slot at boot sends e.g. [mic, mic, mic, loopback, unused].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Layout {
+    pub mics: std::ops::Range<usize>,
+    pub loopback: Option<usize>,
+}
+
+impl Layout {
+    /// What the protocol says: the mics, then the loopback last.
+    pub fn assumed(channels: usize) -> Self {
+        let channels = channels.max(2);
+        Layout { mics: 0..channels - 1, loopback: Some(channels - 1) }
+    }
+
+    /// Mics tell themselves apart by correlation: room noise reaches all of them nearly
+    /// alike (r ≈ 0.8 on the LX01), while unused slots and a silent loopback carry
+    /// independent noise (r ≈ 0). The loopback is the slot after the last mic.
+    /// `corr[i]` is the correlation of channels i and i+1; None without two mics.
+    fn from_correlations(corr: &[f64]) -> Option<Self> {
+        let channels = corr.len() + 1;
+        let mut best: Option<std::ops::Range<usize>> = None;
+        let mut i = 0;
+        while i < corr.len() {
+            if corr[i] > MIC_CORRELATION {
+                let start = i;
+                while i < corr.len() && corr[i] > MIC_CORRELATION {
+                    i += 1;
+                }
+                let run = start..i + 1;
+                if best.as_ref().is_none_or(|b| run.len() > b.len()) {
+                    best = Some(run);
+                }
+            }
+            i += 1;
+        }
+        best.map(|mics| Layout { loopback: (mics.end < channels).then_some(mics.end), mics })
+    }
+}
+
+const MIC_CORRELATION: f64 = 0.4;
+
+/// Works out the [`Layout`] from audio while nothing plays (echo would make the loopback
+/// look like a mic). A new layout must show up in two windows in a row.
+pub struct LayoutFinder {
+    pub layout: Layout,
+    channels: usize,
+    n: usize,
+    sum: Vec<f64>,
+    squares: Vec<f64>,
+    cross: Vec<f64>,
+    pending: Option<Layout>,
+}
+
+impl LayoutFinder {
+    const WINDOW: usize = 2 * MIC_RATE;
+
+    pub fn new(channels: usize) -> Self {
+        let channels = channels.max(2);
+        LayoutFinder {
+            layout: Layout::assumed(channels),
+            channels,
+            n: 0,
+            sum: vec![0.0; channels],
+            squares: vec![0.0; channels],
+            cross: vec![0.0; channels - 1],
+            pending: None,
+        }
+    }
+
+    /// Feeds a chunk recorded while nothing played; returns the layout when it changes.
+    pub fn feed(&mut self, chunk: &[u8]) -> Option<Layout> {
+        if self.channels < 3 {
+            return None; // one mic and the loopback: nothing to find
+        }
+        let c = self.channels;
+        for frame in chunk.chunks_exact(2 * c) {
+            let x: Vec<f64> = frame.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f64).collect();
+            for i in 0..c {
+                self.sum[i] += x[i];
+                self.squares[i] += x[i] * x[i];
+                if i + 1 < c {
+                    self.cross[i] += x[i] * x[i + 1];
+                }
+            }
+            self.n += 1;
+        }
+        if self.n < Self::WINDOW {
+            return None;
+        }
+        let n = self.n as f64;
+        let var = |i: usize| self.squares[i] / n - (self.sum[i] / n).powi(2);
+        let corr: Vec<f64> = (0..c - 1)
+            .map(|i| {
+                let cov = self.cross[i] / n - (self.sum[i] / n) * (self.sum[i + 1] / n);
+                cov / (var(i) * var(i + 1)).sqrt().max(1e-9)
+            })
+            .collect();
+        self.n = 0;
+        self.sum.fill(0.0);
+        self.squares.fill(0.0);
+        self.cross.fill(0.0);
+        let found = Layout::from_correlations(&corr)?;
+        if found == self.layout {
+            self.pending = None;
+            return None;
+        }
+        if self.pending.as_ref() == Some(&found) {
+            self.pending = None;
+            self.layout = found.clone();
+            return Some(found);
+        }
+        self.pending = Some(found);
+        None
+    }
+
+    /// Forget what was gathered (playback started).
+    pub fn interrupt(&mut self) {
+        self.n = 0;
+        self.sum.fill(0.0);
+        self.squares.fill(0.0);
+        self.cross.fill(0.0);
+    }
+}
+
+/// One chunk from the speaker split into its channels.
 pub struct Channels {
     pub mics: Vec<Vec<i16>>,
+    /// Silence when the speaker isn't sending its loopback.
     pub loopback: Vec<i16>,
 }
 
 impl Channels {
-    pub fn split(chunk: &[u8], channels: usize) -> Self {
+    pub fn split(chunk: &[u8], channels: usize, layout: &Layout) -> Self {
         let channels = channels.max(2);
         let samples: Vec<i16> = chunk.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
         let frames = samples.len() / channels;
         let column = |c: usize| (0..frames).map(|f| samples[f * channels + c]).collect::<Vec<_>>();
-        Channels { mics: (0..channels - 1).map(column).collect(), loopback: column(channels - 1) }
+        Channels {
+            mics: layout.mics.clone().filter(|&c| c < channels).map(column).collect(),
+            loopback: layout.loopback.filter(|&c| c < channels).map_or_else(|| vec![0; frames], column),
+        }
     }
 
     pub fn mix(&self) -> Vec<i16> {
@@ -254,5 +384,47 @@ mod stretch_tests {
         let mut st = Stretch::new(1.0);
         assert_eq!(st.push(&input), input);
         assert!(st.finish().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_mics_and_the_loopback_after_them() {
+        let l = |c: &[f64]| Layout::from_correlations(c);
+        assert_eq!(l(&[0.8, 0.8, 0.8, 0.0]), Some(Layout::assumed(5)));
+        // Locked one slot late: [mic, mic, mic, loopback, unused].
+        assert_eq!(l(&[0.8, 0.8, 0.0, 0.0]), Some(Layout { mics: 0..3, loopback: Some(3) }));
+        // One slot early: [unused, mic, mic, mic, mic], no loopback sent.
+        assert_eq!(l(&[0.0, 0.8, 0.8, 0.8]), Some(Layout { mics: 1..5, loopback: None }));
+        assert_eq!(l(&[0.0, 0.1, 0.0, 0.0]), None);
+    }
+
+    /// Correlated "room noise" on channels 0-2, independent noise on 3 and 4.
+    #[test]
+    fn switches_after_two_windows_that_agree() {
+        let mut f = LayoutFinder::new(5);
+        let mut seed = 1u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64 / (1u64 << 30) as f64 - 1.0) * 300.0
+        };
+        let mut chunk = || {
+            let mut out = Vec::new();
+            for _ in 0..1600 {
+                let room = rnd();
+                let v = [room + rnd() * 0.3, room + rnd() * 0.3, room + rnd() * 0.3, rnd() * 0.01, rnd() * 0.1];
+                for x in v {
+                    out.extend_from_slice(&(x as i16).to_le_bytes());
+                }
+            }
+            out
+        };
+        let changes: Vec<Layout> = (0..40).filter_map(|_| f.feed(&chunk())).collect();
+        assert_eq!(changes, vec![Layout { mics: 0..3, loopback: Some(3) }]);
+        let split = Channels::split(&chunk(), 5, &f.layout);
+        assert_eq!(split.mics.len(), 3);
     }
 }
