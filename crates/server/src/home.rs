@@ -21,6 +21,11 @@ pub enum Announce {
         speaker: Option<String>,
         text: String,
     },
+    /// Turn a speaker's microphones off or on; `None` = every speaker.
+    Mute {
+        speaker: Option<String>,
+        muted: bool,
+    },
     /// Write each speaker's recent audio to the data dir, for tuning.
     Dump,
 }
@@ -28,7 +33,9 @@ pub enum Announce {
 impl Announce {
     pub fn is_for(&self, name: &str) -> bool {
         match self {
-            Announce::Volume { speaker, .. } | Announce::Say { speaker, .. } => speaker.as_deref().is_none_or(|s| s == name),
+            Announce::Volume { speaker, .. } | Announce::Say { speaker, .. } | Announce::Mute { speaker, .. } => {
+                speaker.as_deref().is_none_or(|s| s == name)
+            }
             _ => true,
         }
     }
@@ -48,6 +55,8 @@ pub struct Speaker {
     pub state: String,
     /// The line-out volume the server last set (0-31).
     pub volume: i32,
+    /// Microphones off, as the speaker reports it.
+    pub muted: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -88,14 +97,20 @@ impl Home {
 
     // Speakers report themselves here so the app can list them.
 
-    pub fn speaker_connected(&self, name: &str, volume: i32) {
-        let s = Speaker { name: name.into(), connected_at: jiff::Timestamp::now().as_second(), state: "idle".into(), volume };
+    pub fn speaker_connected(&self, name: &str, volume: i32, muted: bool) {
+        let s = Speaker { name: name.into(), connected_at: jiff::Timestamp::now().as_second(), state: "idle".into(), volume, muted };
         self.speakers.lock().unwrap().insert(name.into(), s);
     }
 
     pub fn speaker_state(&self, name: &str, state: &str) {
         if let Some(s) = self.speakers.lock().unwrap().get_mut(name) {
             s.state = state.into();
+        }
+    }
+
+    pub fn speaker_muted(&self, name: &str, muted: bool) {
+        if let Some(s) = self.speakers.lock().unwrap().get_mut(name) {
+            s.muted = muted;
         }
     }
 

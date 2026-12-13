@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// What Jarvis heard and said, newest first (the server keeps 30 days).
+/// What Potato heard and said, newest first (the server keeps 30 days).
 struct ConversationsView: View {
     @Environment(Session.self) private var session
     @State private var entries: [LogEntry] = []
@@ -12,7 +12,7 @@ struct ConversationsView: View {
         NavigationStack {
             List {
                 if entries.isEmpty, error == nil {
-                    ContentUnavailableView("Nothing yet", systemImage: "text.bubble", description: Text("Say \"Hey Jarvis\" to the speaker."))
+                    ContentUnavailableView("Nothing yet", systemImage: "text.bubble", description: Text("Say \"小土豆\" to the speaker."))
                 }
                 ForEach(entries) { e in
                     EntryRow(entry: e)
@@ -73,7 +73,7 @@ struct EntryRow: View {
     }
 
     private var text: String {
-        entry.kind == "quiet" ? "Not meant for Jarvis: stayed quiet" : entry.text
+        entry.kind == "quiet" ? "Not meant for Potato: stayed quiet" : entry.text
     }
 
     private var icon: String {

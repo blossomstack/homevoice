@@ -1,6 +1,6 @@
 # Management API
 
-What the homevoice app uses to manage the server. Base URL: the server's public address (`HOMEVOICE_PUBLIC_URL`, at home `https://jarvis.lan.tthh.ca`). JSON in and out; errors are `{"error": "<code>", "message": "<text>"}`.
+What the homevoice app uses to manage the server. Base URL: the server's public address (`HOMEVOICE_PUBLIC_URL`, at home `https://potato.lan.tthh.ca`). JSON in and out; errors are `{"error": "<code>", "message": "<text>"}`.
 
 ## Pairing a phone
 
@@ -15,12 +15,13 @@ Every other call sends `Authorization: Bearer <token>`; without a valid one: `40
 
 | Call | Does |
 |---|---|
-| `GET /api/status` | `{"device", "speakers": [{"name", "connected_at", "state": "idle"\|"listening"\|"replying", "volume": 0-31}], "timers": [{"label", "seconds_left"}], "settings", "calendar"}` |
+| `GET /api/status` | `{"device", "speakers": [{"name", "connected_at", "state": "idle"\|"listening"\|"replying", "volume": 0-31, "muted": bool}], "timers": [{"label", "seconds_left"}], "settings", "calendar"}` |
 | `PUT /api/settings` | Replaces the settings (send them all), returns what was saved after clamping: `{"speaking_speed": 0.6-1.2, "wake_threshold": 0.1-0.95, "model", "effort": "low"\|"medium"\|"high", "location", "default_volume": 0-31}` |
 | `POST /api/speakers/{name}/volume {"value": 0-31}` | `{name}` = a speaker, or `all` |
 | `POST /api/speakers/{name}/say {"text"}` | The speaker says it (≤ 500 characters) |
+| `POST /api/speakers/{name}/mute {"muted": bool}` | Asks the speaker to turn its microphones off/on. The status (`speakers[].muted`) changes when the speaker confirms. |
 | `POST /api/timers/cancel {"label"}` | Empty label cancels all → `{"cancelled", "timers"}` |
-| `GET /api/memory` | `[{"id", "text", "created_at"}]`: what Jarvis remembers |
+| `GET /api/memory` | `[{"id", "text", "created_at"}]`: what Potato remembers |
 | `POST /api/memory {"text"}`, `PUT /api/memory/{id} {"text"}`, `DELETE /api/memory/{id}` | Edit it |
 | `GET /api/conversations?before=<id>&limit=<n>` | Newest first: `[{"id", "at", "speaker", "kind": "heard"\|"said"\|"quiet"\|"tool", "text"}]`. Kept 30 days. |
 | `DELETE /api/conversations` | Clears the log → `{"deleted"}` |

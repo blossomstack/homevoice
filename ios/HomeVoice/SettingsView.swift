@@ -32,11 +32,11 @@ struct SettingsView: View {
                     Section {
                         VStack(alignment: .leading) {
                             Text("Wake word sensitivity: \(sensitivityText(binding.wrappedValue.wakeThreshold))")
-                            // Higher sensitivity = a lower score threshold.
-                            Slider(value: Binding(get: { 1 - binding.wrappedValue.wakeThreshold }, set: { binding.wrappedValue.wakeThreshold = 1 - $0 }), in: 0.4...0.8, step: 0.05)
+                            // Higher sensitivity = a lower trigger threshold (the keyword spotter's 0.05-0.5).
+                            Slider(value: Binding(get: { 0.55 - binding.wrappedValue.wakeThreshold }, set: { binding.wrappedValue.wakeThreshold = 0.55 - $0 }), in: 0.05...0.5, step: 0.05)
                         }
                     } footer: {
-                        Text("More sensitive hears \"Hey Jarvis\" from further away but wakes by mistake more often.")
+                        Text("More sensitive hears \"小土豆\" from further away but wakes by mistake more often.")
                     }
                     Section("Brain") {
                         Picker("Model", selection: binding.model) {
@@ -97,8 +97,8 @@ struct SettingsView: View {
 
     private func sensitivityText(_ threshold: Double) -> String {
         switch threshold {
-        case ..<0.3: "high"
-        case ..<0.45: "normal"
+        case ..<0.15: "high"
+        case ..<0.35: "normal"
         default: "low"
         }
     }

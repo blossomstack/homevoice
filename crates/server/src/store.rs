@@ -42,7 +42,7 @@ impl Settings {
     /// Clamps everything into range, so a bad value from the app can't break a reply.
     pub fn sane(mut self) -> Self {
         self.speaking_speed = self.speaking_speed.clamp(0.6, 1.2);
-        self.wake_threshold = self.wake_threshold.clamp(0.1, 0.95);
+        self.wake_threshold = self.wake_threshold.clamp(0.05, 0.6);
         self.default_volume = self.default_volume.clamp(0, 31);
         if !["low", "medium", "high"].contains(&self.effort.as_str()) {
             self.effort = "low".into();

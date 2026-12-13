@@ -19,12 +19,15 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - name: Wake word model hears "hey jarvis"
+      - name: Wake word model hears "小土豆" and nothing else
         run: |
-          mkdir -p models
-          for m in melspectrogram embedding_model hey_jarvis_v0.1; do
-            curl -sSfL -o models/$m.onnx https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/$m.onnx
-          done
+          K=sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20
+          curl -sSfL https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/$K.tar.bz2 | tar xj
+          mkdir -p models/kws
+          cp $K/encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx models/kws/encoder.int8.onnx
+          cp $K/decoder-epoch-13-avg-2-chunk-16-left-64.onnx models/kws/decoder.onnx
+          cp $K/joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx models/kws/joiner.int8.onnx
+          cp $K/tokens.txt models/kws/tokens.txt
           cargo test -p homevoice-server --locked -- --ignored --nocapture
 
   speaker:

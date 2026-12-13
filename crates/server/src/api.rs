@@ -53,6 +53,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/api/settings", put(put_settings))
         .route("/api/speakers/{name}/volume", post(speaker_volume))
         .route("/api/speakers/{name}/say", post(speaker_say))
+        .route("/api/speakers/{name}/mute", post(speaker_mute))
         .route("/api/timers/cancel", post(cancel_timer))
         .route("/api/memory", get(list_notes).post(add_note))
         .route("/api/memory/{id}", put(edit_note).delete(delete_note))
@@ -209,6 +210,19 @@ async fn speaker_say(State(api): State<Arc<Api>>, headers: HeaderMap, Path(name)
         return Err(err(StatusCode::BAD_REQUEST, "empty", "nothing to say"));
     }
     api.home.announce(Announce::Say { speaker: target(name), text });
+    ok(json!({}))
+}
+
+#[derive(Deserialize)]
+struct MuteBody {
+    muted: bool,
+}
+
+/// Asks the speaker to turn its microphones off or on. The speaker reports back, and
+/// that report is what the status shows: the app never claims a state the speaker isn't in.
+async fn speaker_mute(State(api): State<Arc<Api>>, headers: HeaderMap, Path(name): Path<String>, Json(body): Json<MuteBody>) -> ApiResult {
+    device(&api, &headers)?;
+    api.home.announce(Announce::Mute { speaker: target(name), muted: body.muted });
     ok(json!({}))
 }
 

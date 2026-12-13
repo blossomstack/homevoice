@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// What Jarvis remembers about the family: it reads these before every conversation.
+/// What Potato remembers about the family: it reads these before every conversation.
 struct MemoryView: View {
     @Environment(Session.self) private var session
     @State private var notes: [Note] = []
@@ -13,7 +13,7 @@ struct MemoryView: View {
             List {
                 Section {
                     if notes.isEmpty, error == nil {
-                        Text("Nothing yet. Tell Jarvis \"remember that…\", or add a note here.").foregroundStyle(.secondary)
+                        Text("Nothing yet. Tell Potato \"remember that…\", or add a note here.").foregroundStyle(.secondary)
                     }
                     ForEach(notes) { n in
                         Button { editing = n } label: { Text(n.text) }.tint(.primary)
@@ -24,7 +24,7 @@ struct MemoryView: View {
                         Task { for n in gone { await delete(n) } }
                     }
                 } footer: {
-                    Text("Jarvis reads these before every conversation.")
+                    Text("Potato reads these before every conversation.")
                 }
                 ErrorBanner(message: error)
             }

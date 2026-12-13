@@ -13,7 +13,7 @@ targets:
     info:
       path: HomeVoice/Info.plist
       properties:
-        CFBundleDisplayName: Jarvis
+        CFBundleDisplayName: Potato
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}

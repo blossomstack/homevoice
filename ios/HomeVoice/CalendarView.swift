@@ -45,7 +45,7 @@ struct CalendarView: View {
                 } header: {
                     Text("Connected")
                 } footer: {
-                    Text("Each family member connects their own Google account. Jarvis can then answer \"what's on tomorrow?\" and add events when asked.")
+                    Text("Each family member connects their own Google account. Potato can then answer \"what's on tomorrow?\" and add events when asked.")
                 }
                 if let events {
                     Section("Next 7 days") {
@@ -64,7 +64,7 @@ struct CalendarView: View {
                 Button("Continue") { Task { await connect() } }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Jarvis uses this name, as in \"add it to Mom's calendar\".")
+                Text("Potato uses this name, as in \"add it to Mom's calendar\".")
             }
             .refreshable { await load() }
             .task { await load() }

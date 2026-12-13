@@ -15,14 +15,16 @@ struct HomeView: View {
             List {
                 Section("Speakers") {
                     if let speakers = status?.speakers, !speakers.isEmpty {
-                        ForEach(speakers) { s in SpeakerRow(speaker: s, setVolume: { v in await setVolume(s.name, v) }) }
+                        ForEach(speakers) { s in
+                            SpeakerRow(speaker: s, setVolume: { v in await setVolume(s.name, v) }, setMuted: { m in await setMuted(s.name, m) })
+                        }
                     } else if status != nil {
                         Label("No speaker is connected", systemImage: "wifi.slash").foregroundStyle(.secondary)
                     }
                 }
                 Section {
                     HStack {
-                        TextField("Make Jarvis say something", text: $sayText)
+                        TextField("Make Potato say something", text: $sayText)
                             .submitLabel(.send)
                             .onSubmit { Task { await say() } }
                         Button {
@@ -74,11 +76,11 @@ struct HomeView: View {
                 } header: {
                     Text("Missed wake-ups")
                 } footer: {
-                    Text("Times Jarvis woke up but heard no request: a false wake, or a question it missed. Play one to hear which.")
+                    Text("Times Potato woke up but heard no request: a false wake, or a question it missed. Play one to hear which.")
                 }
                 ErrorBanner(message: error)
             }
-            .navigationTitle("Jarvis")
+            .navigationTitle("Potato")
             .refreshable { await load() }
             .task {
                 while !Task.isCancelled {
@@ -99,6 +101,17 @@ struct HomeView: View {
         guard let api = session.api else { return }
         _ = await attempt(session, $error) { try await api.setVolume(speaker, value) }
         await load()
+    }
+
+    private func setMuted(_ speaker: String, _ muted: Bool) async {
+        guard let api = session.api else { return }
+        _ = await attempt(session, $error) { try await api.setMuted(speaker, muted) }
+        // The speaker confirms, then the status changes: poll briefly for it.
+        for _ in 0..<6 {
+            try? await Task.sleep(for: .milliseconds(400))
+            await load()
+            if status?.speakers.first(where: { $0.name == speaker })?.muted == muted { break }
+        }
     }
 
     private func say() async {
@@ -143,6 +156,7 @@ struct HomeView: View {
 struct SpeakerRow: View {
     let speaker: Speaker
     let setVolume: (Int) async -> Void
+    let setMuted: (Bool) async -> Void
     @State private var level: Double = 0
     @State private var editing = false
 
@@ -151,6 +165,14 @@ struct SpeakerRow: View {
             HStack {
                 Label(speaker.name, systemImage: "hifispeaker.fill")
                 Spacer()
+                Button {
+                    Task { await setMuted(!speaker.muted) }
+                } label: {
+                    Image(systemName: speaker.muted ? "mic.slash.fill" : "mic.fill")
+                        .foregroundStyle(speaker.muted ? .red : .secondary)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(speaker.muted ? "Turn microphones on" : "Turn microphones off")
                 Text(stateText).font(.caption.weight(.medium)).padding(.horizontal, 8).padding(.vertical, 3)
                     .background(stateColor.opacity(0.15), in: Capsule())
                     .foregroundStyle(stateColor)
@@ -170,7 +192,8 @@ struct SpeakerRow: View {
     }
 
     private var stateText: String {
-        switch speaker.state {
+        if speaker.muted { return "Mic off" }
+        return switch speaker.state {
         case "listening": "Listening"
         case "replying": "Talking"
         default: "Ready"
@@ -178,7 +201,8 @@ struct SpeakerRow: View {
     }
 
     private var stateColor: Color {
-        switch speaker.state {
+        if speaker.muted { return .red }
+        return switch speaker.state {
         case "listening": .blue
         case "replying": .green
         default: .secondary

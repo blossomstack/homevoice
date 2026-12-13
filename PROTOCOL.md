@@ -10,7 +10,8 @@ A wrong token gets `401` before the upgrade. The speaker reconnects on its own (
 
 | Message | When |
 |---|---|
-| `{"type": "hello", "name": "lx01"}` | First message after connecting. |
+| `{"type": "hello", "name": "lx01", "muted": bool}` | First message after connecting. |
+| `{"type": "muted", "muted": bool}` | The microphones were turned off or on (the button, or a `mute` command). While muted the speaker sends no audio at all. |
 | `{"type": "playback", "playing": true \| false}` | When playback starts, and when it ends or is stopped. Informational. |
 | `{"type": "button", "name": "talk"}` | The talk button was pressed: listen as if the wake word was said. (Volume buttons are handled on the speaker.) |
 
@@ -23,6 +24,7 @@ A wrong token gets `401` before the upgrade. The speaker reconnects on its own (
 |---|---|
 | `{"type": "stop"}` | Drop everything queued and stop playing at once (the person spoke over the reply). |
 | `{"type": "volume", "value": 0-31}` | Set the speaker's line-out volume. |
+| `{"type": "mute", "muted": bool}` | Turn the microphones off or on; the speaker answers with `muted`. |
 
 Everything else (wake word, listening, replies, timers) is the server's business; the speaker only streams and plays.
 

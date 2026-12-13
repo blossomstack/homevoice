@@ -5,7 +5,7 @@ import Security
 /// Which server this phone talks to and its pairing token (kept in the Keychain).
 @Observable
 final class Session {
-    static let defaultServer = "https://jarvis.lan.tthh.ca"
+    static let defaultServer = "https://potato.lan.tthh.ca"
 
     var server: String
     private(set) var token: String?

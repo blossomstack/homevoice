@@ -15,6 +15,7 @@ struct Speaker: Codable, Identifiable, Hashable {
     let connectedAt: Int64
     let state: String
     let volume: Int
+    let muted: Bool
 }
 
 struct TimerInfo: Codable, Identifiable, Hashable {
@@ -164,6 +165,10 @@ struct API {
 
     func setVolume(_ speaker: String, _ value: Int) async throws {
         try await send("POST", "api/speakers/\(speaker)/volume", body: ["value": value])
+    }
+
+    func setMuted(_ speaker: String, _ muted: Bool) async throws {
+        try await send("POST", "api/speakers/\(speaker)/mute", body: ["muted": muted])
     }
 
     func say(_ speaker: String, _ text: String) async throws {

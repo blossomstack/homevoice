@@ -102,6 +102,8 @@ struct Session {
     last_speech: Option<Instant>,
     recent: Recent,
     registered: bool,
+    /// The speaker's microphones are off: nothing is heard, nothing is kept.
+    muted: bool,
 }
 
 impl Session {
@@ -131,6 +133,7 @@ impl Session {
             last_speech: None,
             recent: Recent::default(),
             registered: false,
+            muted: false,
         })
     }
 
@@ -151,6 +154,7 @@ impl Session {
                     Ok(a) if !a.is_for(&self.name) => {}
                     Ok(Announce::Alarm(text)) => self.announce(text, Some(audio::chime_alarm())).await?,
                     Ok(Announce::Say { text, .. }) => self.announce(text, None).await?,
+                    Ok(Announce::Mute { muted, .. }) => self.send_json(json!({"type": "mute", "muted": muted})).await?,
                     Ok(Announce::Volume { value, .. }) => self.send_json(json!({"type": "volume", "value": value})).await?,
                     Ok(Announce::Dump) => self.recent.dump(&self.ctx.data, &self.name, usize::MAX),
                     Err(_) => {}
@@ -161,6 +165,9 @@ impl Session {
     }
 
     async fn on_audio(&mut self, chunk: &[u8]) -> anyhow::Result<()> {
+        if self.muted {
+            return Ok(()); // the speaker sends nothing while muted; a stray chunk is dropped too
+        }
         let clean = self.front.process(chunk);
         self.recent.push(chunk, &clean);
         let threshold = self.ctx.store.wake_threshold();
@@ -205,16 +212,34 @@ impl Session {
         match v["type"].as_str() {
             Some("hello") => {
                 self.name = v["name"].as_str().unwrap_or("speaker").to_string();
+                self.muted = v["muted"].as_bool().unwrap_or(false);
                 let volume = self.ctx.store.settings().default_volume;
-                self.ctx.home.speaker_connected(&self.name, volume);
+                self.ctx.home.speaker_connected(&self.name, volume, self.muted);
                 self.registered = true;
                 self.send_json(json!({"type": "volume", "value": volume})).await?;
-                tracing::info!(speaker = %self.name, "connected");
+                tracing::info!(speaker = %self.name, muted = self.muted, "connected");
+            }
+            Some("muted") => {
+                let muted = v["muted"].as_bool().unwrap_or(false);
+                if muted != self.muted {
+                    self.muted = muted;
+                    self.ctx.home.speaker_muted(&self.name, muted);
+                    tracing::info!(speaker = %self.name, muted, "microphones");
+                    if muted {
+                        self.listener = None;
+                        self.set_phase(Phase::Idle);
+                    }
+                    self.announce(if muted { "麦克风已关闭。" } else { "麦克风已打开。" }.into(), None).await?;
+                }
             }
             Some("playback") => {}
             Some("button") if v["name"] == "talk" => {
                 tracing::info!(speaker = %self.name, "talk button");
-                self.wake_up().await?;
+                if self.muted {
+                    self.announce("麦克风关着呢。长按这个按钮可以打开。".into(), None).await?;
+                } else {
+                    self.wake_up().await?;
+                }
             }
             _ => tracing::warn!("unknown message: {text}"),
         }
