@@ -406,6 +406,9 @@ pub mod asr {
     use super::*;
     use std::collections::BTreeMap;
 
+    /// What a failed call returns: counted and reported, never taken as "nothing heard".
+    pub const ERROR: &str = "<recognizer error>";
+
     /// One clip through the recognizer, with an optional context (words to expect).
     pub async fn transcribe_with(http: &reqwest::Client, base: &str, pcm: &[i16], context: Option<&str>) -> String {
         use base64::Engine;
@@ -419,9 +422,9 @@ pub mod asr {
             serde_json::json!({"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": audio, "format": "wav"}}]}),
         );
         let body = serde_json::json!({"messages": messages, "temperature": 0});
-        let Ok(r) = http.post(format!("{base}/v1/chat/completions")).json(&body).send().await else { return String::new() };
+        let Ok(r) = http.post(format!("{base}/v1/chat/completions")).json(&body).send().await else { return ERROR.into() };
         let v: serde_json::Value = r.json().await.unwrap_or_default();
-        let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+        let Some(raw) = v["choices"][0]["message"]["content"].as_str() else { return ERROR.into() };
         raw.rsplit("<asr_text>").next().unwrap_or_default().trim().to_string()
     }
 
@@ -438,11 +441,13 @@ pub mod asr {
             .filter(|c| if only.is_empty() { !c.set.starts_with("real") } else { only.split(',').any(|s| c.set.starts_with(s)) })
             .collect();
         let mut by_set: BTreeMap<&str, (usize, usize, f64)> = BTreeMap::new();
+        let mut errors = 0;
         let mut times = Vec::new();
         for c in &clips {
             let t = std::time::Instant::now();
             let text = transcribe_with(&http, &base, &c.pcm, std::env::var("CONTEXT").ok().as_deref()).await;
             let secs = t.elapsed().as_secs_f64();
+            errors += (text == ERROR) as usize;
             times.push((c.pcm.len() as f64 / MIC_RATE as f64, secs));
             let woke = has_wake(&text);
             let e = by_set.entry(c.set).or_default();
@@ -455,6 +460,9 @@ pub mod asr {
         }
         for (s, (n, w, secs)) in &by_set {
             println!("{s:10} woke {w}/{n}   {:.2} s per clip", secs / *n as f64);
+        }
+        if errors > 0 {
+            println!("RECOGNIZER ERRORS: {errors} of {} calls failed; these results are not valid", clips.len());
         }
         let short: Vec<f64> = times.iter().filter(|(d, _)| *d < 5.0).map(|(_, s)| *s).collect();
         println!("clips under 5 s: mean {:.2} s to transcribe", short.iter().sum::<f64>() / short.len().max(1) as f64);
@@ -534,6 +542,77 @@ mod echo {
                     );
                 }
             }
+        }
+    }
+}
+
+/// The two-pass rule: plain recognition has the wake phrase, or recognition told to expect
+/// "小土豆" reads "小土豆, <request>" where the plain one read "<a short mishearing><request>".
+/// Context alone invents the name on short or unclear audio ("嗯。" → "小土豆。"); requiring
+/// the request to match keeps only the real ones.
+pub fn two_pass_wake(plain: &str, biased: &str) -> bool {
+    if has_wake(plain) {
+        return true;
+    }
+    let keep = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let (p, b) = (keep(plain), keep(biased));
+    let Some(rest) = b.strip_prefix("小土豆") else { return false };
+    if rest.chars().count() < 2 {
+        return false;
+    }
+    match p.strip_suffix(rest) {
+        Some(mangled) => mangled.chars().count() <= 3,
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod two_pass {
+    use super::*;
+
+    #[test]
+    fn keeps_misheard_names_and_drops_invented_ones() {
+        assert!(two_pass_wake("都现在几点了？", "小土豆，现在几点了？"));
+        assert!(two_pass_wake("徐州现在几点了？", "小土豆，现在几点了？"));
+        assert!(two_pass_wake("小朋友，帮我定个十分钟的闹钟。", "小土豆，帮我定个十分钟的闹钟。"));
+        assert!(two_pass_wake("小土豆。", ""));
+        assert!(!two_pass_wake("嗯。", "小土豆。"));
+        assert!(!two_pass_wake("对，学习的。", "对，小土豆。"));
+        assert!(!two_pass_wake("都比较新。", "小土豆，你看。"));
+        assert!(!two_pass_wake("你看，你下面有两个呀。", "你看，你小土豆是哪个呀？"));
+        assert!(!two_pass_wake("我但是我最想去当个导游。", "小土豆，我今天就发多少钱一根？"));
+    }
+
+    /// Both passes on every clip; prints the rule's hits and false wakes by set.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn two_pass_eval() {
+        use std::collections::BTreeMap;
+        let base = std::env::var("ASR").unwrap_or_else(|_| "http://127.0.0.1:18080".into());
+        let http = reqwest::Client::new();
+        let clips = clips();
+        let mut by_set: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
+        let mut errors = 0;
+        for c in &clips {
+            let (plain, biased) =
+                tokio::join!(asr::transcribe_with(&http, &base, &c.pcm, None), asr::transcribe_with(&http, &base, &c.pcm, Some("小土豆")));
+            errors += (plain == asr::ERROR || biased == asr::ERROR) as usize;
+            let woke = two_pass_wake(&plain, &biased);
+            let e = by_set.entry(c.set).or_default();
+            e.0 += 1;
+            e.1 += woke as usize;
+            e.2 += has_wake(&plain) as usize;
+            if woke != c.positive {
+                println!("    {} {}: {} | plain: {plain} | biased: {biased}", if c.positive { "MISS" } else { "FALSE" }, c.set, c.name);
+            } else if woke && !has_wake(&plain) {
+                println!("    RESCUED {}: {} | plain: {plain} | biased: {biased}", c.set, c.name);
+            }
+        }
+        for (s, (n, w, p)) in &by_set {
+            println!("{s:10} two-pass woke {w}/{n}   (plain alone {p}/{n})");
+        }
+        if errors > 0 {
+            println!("RECOGNIZER ERRORS: {errors}; results not valid");
         }
     }
 }
