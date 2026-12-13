@@ -251,6 +251,9 @@ mod tests {
     #[test]
     #[ignore]
     fn wake_eval() {
+        if std::env::var_os("POTATO_DATA").is_none() {
+            return eprintln!("POTATO_DATA not set: skipped");
+        }
         let clips = clips();
         let mut sets: BTreeMap<&str, (usize, f64)> = BTreeMap::new();
         for c in &clips {
@@ -338,6 +341,9 @@ mod sanity {
     #[test]
     #[ignore]
     fn wake_sanity() {
+        if std::env::var_os("POTATO_DATA").is_none() {
+            return eprintln!("POTATO_DATA not set: skipped");
+        }
         let m = &tests_models::LIVE;
         let dir = data().join("models").join(m.dir).join("test_wavs");
         let keywords: String = std::fs::read_to_string(dir.join("keywords.txt"))
@@ -433,6 +439,9 @@ pub mod asr {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn asr_eval() {
+        if std::env::var_os("POTATO_DATA").is_none() {
+            return eprintln!("POTATO_DATA not set: skipped");
+        }
         let base = std::env::var("ASR").unwrap_or_else(|_| "http://127.0.0.1:18080".into());
         let http = reqwest::Client::new();
         let only = std::env::var("SETS").unwrap_or_default();
@@ -480,6 +489,9 @@ mod echo {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn echo_eval() {
+        if std::env::var_os("POTATO_DATA").is_none() {
+            return eprintln!("POTATO_DATA not set: skipped");
+        }
         let d = data();
         let (echo, ech) = read_wav(&d.join("echo-only.wav"));
         let eb: Vec<u8> = echo.iter().flat_map(|s| s.to_le_bytes()).collect();
@@ -570,6 +582,9 @@ mod two_pass {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn two_pass_eval() {
+        if std::env::var_os("POTATO_DATA").is_none() {
+            return eprintln!("POTATO_DATA not set: skipped");
+        }
         use std::collections::BTreeMap;
         let base = std::env::var("ASR").unwrap_or_else(|_| "http://127.0.0.1:18080".into());
         let http = reqwest::Client::new();
