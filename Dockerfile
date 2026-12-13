@@ -1,5 +1,5 @@
-# homevoice server. The wake word models are openWakeWord's pretrained releases
-# (CC BY-NC-SA 4.0: fine for a family assistant, not for anything sold).
+# homevoice server. The wake word "小土豆" runs on sherpa-onnx's zh-en keyword
+# spotter (Apache-2.0), linked statically into the binary; its model is fetched here.
 FROM rust:1-trixie AS build
 WORKDIR /src
 COPY . .
@@ -12,12 +12,16 @@ FROM debian:trixie-slim
 LABEL org.opencontainers.image.source=https://github.com/blossomstack/homevoice
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
-ADD --chmod=644 --checksum=sha256:ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f \
-    https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/melspectrogram.onnx /models/
-ADD --chmod=644 --checksum=sha256:70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f \
-    https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/embedding_model.onnx /models/
-ADD --chmod=644 --checksum=sha256:94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb \
-    https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/hey_jarvis_v0.1.onnx /models/
+ARG KWS=sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20
+ADD --checksum=sha256:68447f4fbc67e70eee3a93961f36e81e98f47aef73ce7e7ca00885c6cd3616a6 \
+    https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/${KWS}.tar.bz2 /tmp/kws.tar.bz2
+RUN apt-get update && apt-get install -y --no-install-recommends bzip2 && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /models/kws && tar xjf /tmp/kws.tar.bz2 -C /tmp \
+    && cp /tmp/${KWS}/encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx /models/kws/encoder.int8.onnx \
+    && cp /tmp/${KWS}/decoder-epoch-13-avg-2-chunk-16-left-64.onnx /models/kws/decoder.onnx \
+    && cp /tmp/${KWS}/joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx /models/kws/joiner.int8.onnx \
+    && cp /tmp/${KWS}/tokens.txt /models/kws/tokens.txt \
+    && rm -rf /tmp/kws.tar.bz2 /tmp/${KWS} && chmod -R a+rX /models
 COPY --from=build /homevoice-server /usr/local/bin/homevoice-server
 ENV HOMEVOICE_MODELS=/models HOMEVOICE_DATA=/data
 EXPOSE 8795

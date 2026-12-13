@@ -45,6 +45,32 @@ impl Volume {
     }
 }
 
+/// Mute: while on, no microphone audio leaves the speaker. Kept on /data so a reboot
+/// doesn't quietly turn the microphones back on.
+struct Mute {
+    on: Cell<bool>,
+    file: std::path::PathBuf,
+}
+
+impl Mute {
+    fn load(file: std::path::PathBuf) -> Self {
+        Mute { on: Cell::new(file.exists()), file }
+    }
+
+    fn set(&self, on: bool) {
+        self.on.set(on);
+        let r = if on { std::fs::write(&self.file, b"1") } else { std::fs::remove_file(&self.file).or(Ok(())) };
+        if let Err(e) = r {
+            log::warn!("mute file: {e}");
+        }
+        log::info!("microphones {}", if on { "muted" } else { "on" });
+    }
+
+    fn status(&self) -> Message {
+        Message::text(serde_json::json!({"type": "muted", "muted": self.on.get()}).to_string())
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -70,7 +96,8 @@ async fn main() -> Result<()> {
     let player = Player::new(play_tx);
     let (button_tx, mut buttons) = mpsc::unbounded_channel();
     buttons::spawn(buttons_path, button_tx);
-    let local = Local { player, volume };
+    let mute = Mute::load(std::path::Path::new(&token_file).with_file_name("muted"));
+    let local = Local { player, volume, mute };
 
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -89,6 +116,7 @@ async fn main() -> Result<()> {
 struct Local {
     player: Player,
     volume: Volume,
+    mute: Mute,
 }
 
 async fn session(
@@ -105,13 +133,23 @@ async fn session(
             tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(req)).await.context("connect timed out")??;
         log::info!("connected to {}", args.server);
         let (mut tx, mut rx) = ws.split();
-        tx.send(Message::text(serde_json::json!({"type": "hello", "name": args.name}).to_string())).await?;
         while mic.try_recv().is_ok() {} // captured while disconnected: stale
         while playback.try_recv().is_ok() {}
-        while buttons.try_recv().is_ok() {} // pressed while disconnected: nobody heard
+        // Pressed while disconnected: nobody heard a talk press, but mute still counts.
+        while let Ok(b) = buttons.try_recv() {
+            if let Button::ToggleMute = b {
+                local.mute.set(!local.mute.on.get());
+            }
+        }
+        let hello = serde_json::json!({"type": "hello", "name": args.name, "muted": local.mute.on.get()});
+        tx.send(Message::text(hello.to_string())).await?;
         loop {
             tokio::select! {
-                Some(chunk) = mic.recv() => tx.send(Message::binary(chunk)).await?,
+                Some(chunk) = mic.recv() => {
+                    if !local.mute.on.get() {
+                        tx.send(Message::binary(chunk)).await?;
+                    }
+                }
                 Some(playing) = playback.recv() => {
                     tx.send(Message::text(serde_json::json!({"type": "playback", "playing": playing}).to_string())).await?;
                 }
@@ -119,10 +157,18 @@ async fn session(
                     Button::VolumeDown => local.volume.step(-3),
                     Button::VolumeUp => local.volume.step(3),
                     Button::Talk => tx.send(Message::text(serde_json::json!({"type": "button", "name": "talk"}).to_string())).await?,
+                    Button::ToggleMute => {
+                        local.mute.set(!local.mute.on.get());
+                        tx.send(local.mute.status()).await?;
+                    }
                 },
                 msg = rx.next() => match msg.context("server closed")?? {
                     Message::Binary(pcm) => local.player.play(pcm.to_vec()),
-                    Message::Text(t) => handle(&t, local),
+                    Message::Text(t) => {
+                        if handle(&t, local) {
+                            tx.send(local.mute.status()).await?;
+                        }
+                    }
                     Message::Close(_) => anyhow::bail!("server closed"),
                     _ => {}
                 },
@@ -140,12 +186,19 @@ async fn session(
 enum Control {
     Stop,
     Volume { value: i32 },
+    Mute { muted: bool },
 }
 
-fn handle(text: &str, local: &Local) {
+/// Applies a server command; true when the mute state changed (to report it back).
+fn handle(text: &str, local: &Local) -> bool {
     match serde_json::from_str::<Control>(text) {
         Ok(Control::Stop) => local.player.stop(),
         Ok(Control::Volume { value }) => local.volume.set(value),
+        Ok(Control::Mute { muted }) => {
+            local.mute.set(muted);
+            return true;
+        }
         Err(e) => log::warn!("bad message {text}: {e}"),
     }
+    false
 }

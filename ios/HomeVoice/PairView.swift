@@ -17,8 +17,8 @@ struct PairView: View {
                 Section {
                     VStack(alignment: .leading, spacing: 8) {
                         Image(systemName: "hifispeaker.2.fill").font(.largeTitle).foregroundStyle(.indigo)
-                        Text("Manage Jarvis").font(.title2.bold())
-                        Text("Pair this phone with the Jarvis server at home. The speaker will say a 6-digit code out loud.")
+                        Text("Manage Potato").font(.title2.bold())
+                        Text("Pair this phone with the Potato server at home. The speaker will say a 6-digit code out loud.")
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 6)
@@ -74,7 +74,7 @@ struct PairView: View {
                 }
                 ErrorBanner(message: error)
             }
-            .navigationTitle("Jarvis")
+            .navigationTitle("Potato")
         }
     }
 

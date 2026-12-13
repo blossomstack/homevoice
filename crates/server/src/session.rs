@@ -1,6 +1,6 @@
 //! One connected speaker: wake word → listen → reply → follow-up, with barge-in.
 //!
-//! Idle: only the wake word runs. On "hey jarvis": chime, open a listener, wait for speech.
+//! Idle: only the wake word runs. On "小土豆": chime, open a listener, wait for speech.
 //! A finished utterance starts a reply (Claude → speech → speaker). After the reply has
 //! played, listen a few more seconds for a follow-up without the wake word, then go idle.
 //! Speaking over a reply (or saying the wake word) stops it at once.
@@ -24,16 +24,16 @@ use crate::wake::Wake;
 const LISTEN_FOR: Duration = Duration::from_secs(8); // after the wake word, for speech to start
 const FOLLOW_UP_FOR: Duration = Duration::from_secs(8); // after a reply, for another question
 const SPEECH_HOLD: Duration = Duration::from_millis(1500); // partials this recent mean someone is talking
-// The wake word fires a moment after "Jarvis" ends, so a request said in the same breath
+// The wake word fires a moment after "小土豆" ends, so a request said in the same breath
 // has already started: the listener gets this much audio from before the wake.
 const PREROLL: usize = audio::MIC_RATE * 3 / 2;
-// What Jarvis said keeps counting as possible echo this long after it stops playing.
+// What Potato said keeps counting as possible echo this long after it stops playing.
 const ECHO_TAIL: Duration = Duration::from_secs(2);
 
 pub struct Ctx {
     pub data: PathBuf,
     pub voice_url: String,
-    pub models: PathBuf,
+    pub spotter: crate::wake::Spotter,
     pub brain: Arc<Brain>,
     pub home: Arc<Home>,
     pub store: Arc<Store>,
@@ -83,7 +83,7 @@ struct Session {
     front: Frontend,
     wake: Wake,
     /// The same model on the mics before echo cancellation, used only while nothing plays:
-    /// noise suppression costs a far-off "hey jarvis" some of its score.
+    /// noise suppression costs a far-off "小土豆" some of its score.
     wake_raw: Wake,
     preroll: std::collections::VecDeque<i16>,
     /// The last reply's text and when it stopped playing, to tell its echo from people.
@@ -102,6 +102,8 @@ struct Session {
     last_speech: Option<Instant>,
     recent: Recent,
     registered: bool,
+    /// The speaker's microphones are off: nothing is heard, nothing is kept.
+    muted: bool,
 }
 
 impl Session {
@@ -111,8 +113,8 @@ impl Session {
         Ok(Session {
             ws,
             front: Frontend::new(),
-            wake: Wake::new(&ctx.models, ctx.store.wake_threshold(), "clean")?,
-            wake_raw: Wake::new(&ctx.models, ctx.store.wake_threshold(), "raw")?,
+            wake: Wake::new(&ctx.spotter, ctx.store.wake_threshold(), "clean"),
+            wake_raw: Wake::new(&ctx.spotter, ctx.store.wake_threshold(), "raw"),
             preroll: std::collections::VecDeque::with_capacity(PREROLL),
             last_said: None,
             last_wake: None,
@@ -131,6 +133,7 @@ impl Session {
             last_speech: None,
             recent: Recent::default(),
             registered: false,
+            muted: false,
         })
     }
 
@@ -151,6 +154,7 @@ impl Session {
                     Ok(a) if !a.is_for(&self.name) => {}
                     Ok(Announce::Alarm(text)) => self.announce(text, Some(audio::chime_alarm())).await?,
                     Ok(Announce::Say { text, .. }) => self.announce(text, None).await?,
+                    Ok(Announce::Mute { muted, .. }) => self.send_json(json!({"type": "mute", "muted": muted})).await?,
                     Ok(Announce::Volume { value, .. }) => self.send_json(json!({"type": "volume", "value": value})).await?,
                     Ok(Announce::Dump) => self.recent.dump(&self.ctx.data, &self.name, usize::MAX),
                     Err(_) => {}
@@ -161,6 +165,9 @@ impl Session {
     }
 
     async fn on_audio(&mut self, chunk: &[u8]) -> anyhow::Result<()> {
+        if self.muted {
+            return Ok(()); // the speaker sends nothing while muted; a stray chunk is dropped too
+        }
         let clean = self.front.process(chunk);
         self.recent.push(chunk, &clean);
         let threshold = self.ctx.store.wake_threshold();
@@ -179,7 +186,7 @@ impl Session {
         self.preroll.drain(..extra);
         if woke && self.last_wake.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             self.last_wake = Some(Instant::now());
-            tracing::info!(speaker = %self.name, "hey jarvis");
+            tracing::info!(speaker = %self.name, "wake word");
             self.wake_up().await?;
         }
         Ok(())
@@ -205,16 +212,34 @@ impl Session {
         match v["type"].as_str() {
             Some("hello") => {
                 self.name = v["name"].as_str().unwrap_or("speaker").to_string();
+                self.muted = v["muted"].as_bool().unwrap_or(false);
                 let volume = self.ctx.store.settings().default_volume;
-                self.ctx.home.speaker_connected(&self.name, volume);
+                self.ctx.home.speaker_connected(&self.name, volume, self.muted);
                 self.registered = true;
                 self.send_json(json!({"type": "volume", "value": volume})).await?;
-                tracing::info!(speaker = %self.name, "connected");
+                tracing::info!(speaker = %self.name, muted = self.muted, "connected");
+            }
+            Some("muted") => {
+                let muted = v["muted"].as_bool().unwrap_or(false);
+                if muted != self.muted {
+                    self.muted = muted;
+                    self.ctx.home.speaker_muted(&self.name, muted);
+                    tracing::info!(speaker = %self.name, muted, "microphones");
+                    if muted {
+                        self.listener = None;
+                        self.set_phase(Phase::Idle);
+                    }
+                    self.announce(if muted { "麦克风已关闭。" } else { "麦克风已打开。" }.into(), None).await?;
+                }
             }
             Some("playback") => {}
             Some("button") if v["name"] == "talk" => {
                 tracing::info!(speaker = %self.name, "talk button");
-                self.wake_up().await?;
+                if self.muted {
+                    self.announce("麦克风关着呢。长按这个按钮可以打开。".into(), None).await?;
+                } else {
+                    self.wake_up().await?;
+                }
             }
             _ => tracing::warn!("unknown message: {text}"),
         }
@@ -248,7 +273,7 @@ impl Session {
                     return Ok(());
                 }
                 let Some(request) = without_wake_phrase(&text) else {
-                    // Only "Hey Jarvis" (the pre-roll, or a pause after the name): keep listening.
+                    // Only "小土豆" (the pre-roll, or a pause after the name): keep listening.
                     tracing::info!(speaker = %self.name, %text, "only the wake phrase");
                     if let Phase::Listening { .. } = self.phase {
                         self.set_phase(Phase::Listening { until: Instant::now() + LISTEN_FOR });
@@ -394,7 +419,7 @@ impl Session {
             }
             Event::Done { end } => {
                 if r.spoken.trim() == SILENT {
-                    tracing::info!("not meant for Jarvis, stayed quiet");
+                    tracing::info!("not meant for Potato, stayed quiet");
                     self.ctx.store.log(&self.name, "quiet", "");
                 } else {
                     tracing::info!(reply = %r.spoken.trim(), "replied");
@@ -492,7 +517,7 @@ impl Session {
         Ok(())
     }
 
-    /// Heard text that is mostly what Jarvis is saying, or just said, is its own voice
+    /// Heard text that is mostly what Potato is saying, or just said, is its own voice
     /// leaking past the echo canceller (it once interrupted its own story).
     fn is_echo(&self, heard: &str) -> bool {
         let now = Instant::now();
@@ -546,11 +571,13 @@ const SILENT: &str = "<silent/>";
 /// How many missed-wake recordings to keep.
 const MISSED_KEEP: usize = 40;
 
-/// The request without a leading "Hey Jarvis" (or a mishearing of it); None when the
+/// The request without a leading "小土豆" (or a mishearing of it); None when the
 /// wake phrase is all there is.
 fn without_wake_phrase(text: &str) -> Option<String> {
     const GREETINGS: [&str; 7] = ["hey", "hi", "hello", "hay", "嘿", "嗨", "黑"];
-    const NAMES: [&str; 8] = ["jarvis", "jervis", "javis", "jarvas", "贾维斯", "加维斯", "嘉维斯", "佳维斯"];
+    // 小土豆 and how speech recognition mishears it.
+    // Never a bare 土豆: "土豆丝好吃" is a sentence about food.
+    const NAMES: [&str; 7] = ["小土豆", "晓土豆", "消土豆", "笑土豆", "肖土豆", "小兔豆", "小土斗"];
     let skip = |t: &str| t.trim_start_matches(|c: char| !c.is_alphanumeric()).to_string();
     let lower = text.to_lowercase();
     let mut rest = skip(&lower);
@@ -646,12 +673,12 @@ mod tests {
 
     #[test]
     fn wake_phrase_is_not_the_request() {
-        assert_eq!(without_wake_phrase("Hey Jarvis."), None);
-        assert_eq!(without_wake_phrase("嘿，贾维斯。"), None);
-        assert_eq!(without_wake_phrase("Hey Jarvis, what time is it?").as_deref(), Some("what time is it?"));
-        assert_eq!(without_wake_phrase("Jarvis 现在几点？").as_deref(), Some("现在几点？"));
+        assert_eq!(without_wake_phrase("小土豆。"), None);
+        assert_eq!(without_wake_phrase("嘿，小土豆！"), None);
+        assert_eq!(without_wake_phrase("消土豆，明天天气怎么样？").as_deref(), Some("明天天气怎么样？"));
+        assert_eq!(without_wake_phrase("小土豆 what time is it?").as_deref(), Some("what time is it?"));
+        assert_eq!(without_wake_phrase("土豆丝好吃吗？").as_deref(), Some("土豆丝好吃吗？"));
         assert_eq!(without_wake_phrase("Hey, what's up?").as_deref(), Some("Hey, what's up?"));
-        assert_eq!(without_wake_phrase("现在几点了？").as_deref(), Some("现在几点了？"));
     }
 
     #[test]
