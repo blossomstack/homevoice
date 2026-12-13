@@ -2,7 +2,7 @@
 
 The LX01 (Xiaomi Mi AI Speaker, Allwinner R16, 120 MB RAM) runs Tina Linux, Allwinner's OpenWrt. The homevoice firmware is the speaker's own root filesystem with Xiaomi's services taken out and the homevoice client put in. The kernel and drivers stay Xiaomi's: there is no source for them.
 
-It starts from a rooted speaker: root SSH (dropbear) with your key in the image's `/etc/dropbear/authorized_keys`. The key is part of the root filesystem, so the rebuilt image keeps it.
+It starts from a rooted speaker: root SSH (dropbear). The keys live in the root filesystem (`/etc/dropbear/authorized_keys`), and the two slots can hold different keys, so `build.sh` takes the keys to install as an argument instead of keeping whatever the stock image had.
 
 ## What changes
 
@@ -30,7 +30,7 @@ ssh lx01 'cat /dev/by-name/rootfs2' > stock-rootfs.img      # or rootfs1, whiche
 cargo zigbuild --release -p homevoice-speaker --target armv7-unknown-linux-musleabihf
 docker run --rm -v "$PWD:/w" -w /w debian:trixie-slim sh -c \
   'apt-get update -qq && apt-get install -y -qq squashfs-tools >/dev/null &&
-   os/build.sh stock-rootfs.img target/armv7-unknown-linux-musleabihf/release/homevoice-speaker homevoice-rootfs.img'
+   os/build.sh stock-rootfs.img target/armv7-unknown-linux-musleabihf/release/homevoice-speaker authorized_keys homevoice-rootfs.img'
 
 # 3. Configure, then flash
 ssh lx01 'mkdir -p /data/homevoice && printf "SERVER=ws://<server>:8795/speaker\nNAME=lx01\nVOLUME=20\n" > /data/homevoice/config'
