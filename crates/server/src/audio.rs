@@ -29,6 +29,11 @@ impl Layout {
     /// independent noise (r ≈ 0). The loopback is the slot after the last mic.
     /// `corr[i]` is the correlation of channels i and i+1; None without two mics.
     fn from_correlations(corr: &[f64]) -> Option<Self> {
+        // A quiet room leaves the mics' own noise on top and their correlation sags:
+        // a window with any pair in between says nothing either way.
+        if corr.iter().any(|&c| c > NOT_MICS && c <= MIC_CORRELATION) {
+            return None;
+        }
         let channels = corr.len() + 1;
         let mut best: Option<std::ops::Range<usize>> = None;
         let mut i = 0;
@@ -49,7 +54,8 @@ impl Layout {
     }
 }
 
-const MIC_CORRELATION: f64 = 0.4;
+const MIC_CORRELATION: f64 = 0.5;
+const NOT_MICS: f64 = 0.15;
 
 /// Works out the [`Layout`] from audio while nothing plays (echo would make the loopback
 /// look like a mic). A new layout must show up in two windows in a row.
@@ -400,6 +406,8 @@ mod layout_tests {
         // One slot early: [unused, mic, mic, mic, mic], no loopback sent.
         assert_eq!(l(&[0.0, 0.8, 0.8, 0.8]), Some(Layout { mics: 1..5, loopback: None }));
         assert_eq!(l(&[0.0, 0.1, 0.0, 0.0]), None);
+        // Mic 0 sagging in a quiet room: undecided, not "mics 1-2".
+        assert_eq!(l(&[0.3, 0.8, 0.0, 0.0]), None);
     }
 
     /// Correlated "room noise" on channels 0-2, independent noise on 3 and 4.

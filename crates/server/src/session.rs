@@ -27,6 +27,12 @@ const SPEECH_HOLD: Duration = Duration::from_millis(1500); // partials this rece
 // The wake word fires a moment after "小土豆" ends, so a request said in the same breath
 // has already started: the listener gets this much audio from before the wake.
 const PREROLL: usize = audio::MIC_RATE * 3 / 2;
+// A wake found in a transcript only counts if the sentence ended this recently.
+const HEARD_WAKE_WITHIN: Duration = Duration::from_secs(15);
+// The speaker answers pings; silence this long means the connection is dead (a speaker
+// that lost power leaves no close behind, and its session would keep answering wakes).
+const PING_EVERY: Duration = Duration::from_secs(10);
+const DEAD_AFTER: Duration = Duration::from_secs(30);
 // What Potato said keeps counting as possible echo this long after it stops playing.
 const ECHO_TAIL: Duration = Duration::from_secs(2);
 
@@ -155,15 +161,20 @@ impl Session {
 
     async fn run(&mut self) -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut ping = tokio::time::interval(PING_EVERY);
+        let mut heard_from = Instant::now();
         loop {
             tokio::select! {
-                msg = self.ws.next() => match msg {
-                    Some(Ok(Message::Binary(b))) => self.on_audio(&b).await?,
-                    Some(Ok(Message::Text(t))) => self.on_message(&t).await?,
-                    Some(Ok(Message::Close(_))) | None => anyhow::bail!("closed"),
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => return Err(e.into()),
-                },
+                msg = self.ws.next() => {
+                    heard_from = Instant::now();
+                    match msg {
+                        Some(Ok(Message::Binary(b))) => self.on_audio(&b).await?,
+                        Some(Ok(Message::Text(t))) => self.on_message(&t).await?,
+                        Some(Ok(Message::Close(_))) | None => anyhow::bail!("closed"),
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => return Err(e.into()),
+                    }
+                }
                 Some(h) = self.heard.recv() => self.on_heard(h).await?,
                 Some((id, ev)) = self.events.recv() => self.on_event(id, ev).await?,
                 a = self.announce.recv() => match a {
@@ -178,6 +189,12 @@ impl Session {
                     Err(_) => {}
                 },
                 _ = tick.tick() => self.on_tick().await?,
+                _ = ping.tick() => {
+                    if heard_from.elapsed() > DEAD_AFTER {
+                        anyhow::bail!("nothing from the speaker for {}s", heard_from.elapsed().as_secs());
+                    }
+                    self.ws.send(Message::Ping(Vec::new().into())).await?;
+                }
             }
         }
     }
@@ -232,7 +249,9 @@ impl Session {
     /// answer the rest of the sentence (or just start listening).
     async fn heard_wake(&mut self, text: String, start_ms: i64, end_ms: i64) -> anyhow::Result<()> {
         let woke_then = self.last_wake_ms >= start_ms - 1000 && self.last_wake_ms <= end_ms + 1000;
-        if self.muted || woke_then || self.reply.is_some() || matches!(self.phase, Phase::Listening { .. }) {
+        // Transcribed late (the recognizer was catching up): too old to answer now.
+        let stale = crate::archive::now_ms() - end_ms > HEARD_WAKE_WITHIN.as_millis() as i64;
+        if self.muted || stale || woke_then || self.reply.is_some() || matches!(self.phase, Phase::Listening { .. }) {
             return Ok(());
         }
         tracing::info!(speaker = %self.name, %text, "wake word from the transcript");
