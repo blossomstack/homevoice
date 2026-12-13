@@ -559,6 +559,7 @@ mod two_pass {
         assert!(two_pass_wake("小朋友，帮我定个十分钟的闹钟。", "小土豆，帮我定个十分钟的闹钟。"));
         assert!(two_pass_wake("小土豆。", ""));
         assert!(!two_pass_wake("嗯。", "小土豆。"));
+        assert!(!two_pass_wake("手机，你看。", "小土豆，你看。"));
         assert!(!two_pass_wake("对，学习的。", "对，小土豆。"));
         assert!(!two_pass_wake("都比较新。", "小土豆，你看。"));
         assert!(!two_pass_wake("你看，你下面有两个呀。", "你看，你小土豆是哪个呀？"));

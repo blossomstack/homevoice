@@ -693,7 +693,8 @@ pub fn two_pass_wake(plain: &str, biased: &str) -> bool {
     let keep = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
     let (p, b) = (keep(plain), keep(biased));
     let Some(rest) = b.strip_prefix("小土豆") else { return false };
-    if rest.chars().count() < 2 {
+    // A real request after the name; two characters ("你看") came out of thin air once.
+    if rest.chars().count() < 3 {
         return false;
     }
     match p.strip_suffix(rest) {
