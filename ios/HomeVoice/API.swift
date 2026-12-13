@@ -123,6 +123,73 @@ struct Events: Codable {
     let problems: [String]
 }
 
+struct TestLine: Codable, Hashable {
+    let n: Int
+    let station: String
+    let hint: String
+    let text: String
+    let echo: Bool
+    /// Seconds to stay quiet after starting before reading.
+    let wait: Double
+}
+
+struct Take: Codable, Hashable {
+    let seconds: Double
+    let channels: Int
+    let noiseDb: Double
+    let speechDb: Double
+    let peakDb: Double
+    let clipped: Bool
+}
+
+struct HeardText: Codable, Hashable {
+    let variant: String
+    let text: String
+    let errors: Int
+    let words: Int
+    let woke: Bool
+}
+
+struct TakeScore: Codable, Hashable {
+    let n: Int
+    let heard: [HeardText]
+}
+
+struct StationScore: Codable, Hashable {
+    let station: String
+    let errorRate: Double
+}
+
+struct VariantScore: Codable, Hashable, Identifiable {
+    var id: String { name }
+    let name: String
+    let label: String
+    let live: Bool
+    let errorRate: Double
+    let stations: [StationScore]
+    let woke: Int
+    let wakeLines: Int
+    let falseWakes: Int
+}
+
+struct TestScore: Codable, Hashable {
+    let createdMs: Int64
+    /// Best first.
+    let variants: [VariantScore]
+    let takes: [TakeScore]
+}
+
+struct VoiceTest: Codable, Identifiable, Hashable {
+    let id: String
+    let speaker: String
+    let createdMs: Int64
+    let lines: [TestLine]
+    let takes: [Int: Take]
+    let score: TestScore?
+    let error: String?
+    let scoring: Bool
+}
+
 struct APIError: LocalizedError {
     let status: Int
     let code: String
@@ -255,6 +322,19 @@ struct API {
     func missed() async throws -> [Missed] { try await call("GET", "api/missed") }
     func missedAudio(_ file: String) async throws -> Data { try await request("GET", "api/missed/\(file)") }
     func deleteMissed(_ file: String) async throws { try await send("DELETE", "api/missed/\(file)") }
+
+    // Voice test
+
+    func voiceTests() async throws -> [VoiceTest] { try await call("GET", "api/voicetests") }
+    func newVoiceTest() async throws -> VoiceTest { try await call("POST", "api/voicetests", body: [String: String]()) }
+    func voiceTest(_ id: String) async throws -> VoiceTest { try await call("GET", "api/voicetests/\(id)") }
+    func deleteVoiceTest(_ id: String) async throws { try await send("DELETE", "api/voicetests/\(id)") }
+    func startTake(_ id: String, _ n: Int) async throws { try await send("POST", "api/voicetests/\(id)/takes/\(n)/start") }
+    func stopTake(_ id: String, _ n: Int) async throws -> Take { try await call("POST", "api/voicetests/\(id)/takes/\(n)/stop") }
+    func scoreVoiceTest(_ id: String) async throws { try await send("POST", "api/voicetests/\(id)/score") }
+    func takeAudio(_ id: String, _ n: Int, variant: String) async throws -> Data {
+        try await request("GET", "api/voicetests/\(id)/takes/\(n)/audio", query: [URLQueryItem(name: "variant", value: variant)])
+    }
 
     // Phones
 

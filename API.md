@@ -33,6 +33,12 @@ Every other call sends `Authorization: Bearer <token>`; without a valid one: `40
 | `DELETE /api/transcript?day=` | Deletes a day's text and audio |
 | `GET /api/summary?day=` | `{"day", "summary": {"day", "text", "model", "created_at"} \| null, "running": bool}` |
 | `POST /api/summary?day=` | `202`: (re)writes the day's summary in the background; poll GET until `running` is false |
+| `POST /api/voicetests {"speaker"?}` | Starts a voice test on a speaker (default: the first connected) → the test: `{"id", "speaker", "created_ms", "lines": [{"n", "station", "hint", "text", "echo", "wait"}], "takes": {n: take}, "score", "error", "scoring"}` |
+| `GET /api/voicetests`, `GET /api/voicetests/{id}`, `DELETE /api/voicetests/{id}` | Past tests, newest first; one test; delete one |
+| `POST /api/voicetests/{id}/takes/{n}/start` | Records line `n` from every mic (Potato talks over `echo` lines). Stay quiet for `wait` seconds, then read. `409 muted` / `no_speaker`. |
+| `POST /api/voicetests/{id}/takes/{n}/stop` | Keeps the take → `{"seconds", "channels", "noise_db", "speech_db", "peak_db", "clipped"}` (dBFS: the room before reading, the loud parts of the reading, the loudest sample) |
+| `POST /api/voicetests/{id}/score` | `202`: scores every take in the background (poll the test until `scoring` is false). `score.variants`, best first: `[{"name", "label", "live", "error_rate", "stations": [{"station", "error_rate"}], "woke", "wake_lines", "false_wakes"}]`; `score.takes`: `[{"n", "heard": [{"variant", "text", "errors", "words", "woke"}]}]` |
+| `GET /api/voicetests/{id}/takes/{n}/audio?variant=` | The take as heard through a variant (`live`, `mix`, `echo`, `beam`, `beam_live`) as mono WAV, or `raw` for every channel |
 | `GET /api/devices`, `DELETE /api/devices/{id}` | Paired phones |
 | `GET /api/calendar` | `{"configured": bool, "accounts": [{"id", "person", "email", "created_at"}]}` |
 | `POST /api/calendar/connect {"person": "Mom"}` | `{"url"}`: open it in a web sign-in sheet with callback scheme `homevoice`. Google returns to `/oauth/google/callback`, which ends at `homevoice://calendar?status=connected&email=…` or `?status=failed&message=…`. `503 not_configured` without a Google client on the server. |

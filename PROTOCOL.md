@@ -5,12 +5,12 @@ A wrong token gets `401` before the upgrade. The speaker reconnects on its own (
 
 ## Speaker → server
 
-- **Binary:** 100 ms of audio, sent continuously: PCM16 little-endian, 16 kHz, 2 channels interleaved. Channel 0 is the four mics mixed; channel 1 is the speaker's own output (the loopback the server cancels as echo). Both come from the same capture frame, so they are already time-aligned.
+- **Binary:** 100 ms of audio, sent continuously: PCM16 little-endian, 16 kHz, `channels` interleaved (from `hello`; the LX01 sends 5). The last channel is the speaker's own output (the loopback the server cancels as echo); the others are the mics, in a fixed order, which the server mixes or beamforms. All come from the same capture frame, so they are already time-aligned.
 - **Text (JSON):**
 
 | Message | When |
 |---|---|
-| `{"type": "hello", "name": "lx01", "muted": bool}` | First message after connecting. |
+| `{"type": "hello", "name": "lx01", "muted": bool, "channels": 5}` | First message after connecting. |
 | `{"type": "muted", "muted": bool}` | The microphones were turned off or on (the button, or a `mute` command). While muted the speaker sends no audio at all. |
 | `{"type": "playback", "playing": true \| false}` | When playback starts, and when it ends or is stopped. Informational. |
 | `{"type": "button", "name": "talk"}` | The talk button was pressed: listen as if the wake word was said. (Volume buttons are handled on the speaker.) |
@@ -31,3 +31,5 @@ Everything else (wake word, listening, replies, timers) is the server's business
 ## Debug
 
 `POST /debug/dump` with the same bearer token asks every connected speaker's session to write its last 20 s of audio (`<name>-<time>-raw.wav` stereo as received, `-clean.wav` after echo cancellation) to the server's data dir.
+
+While the app's voice test records a line on a speaker, its audio is kept for the test instead: no wake word, no transcript.

@@ -34,6 +34,10 @@ pub enum Announce {
         start_ms: i64,
         end_ms: i64,
     },
+    /// Stop talking (the voice test's "while Potato talks" line is over).
+    Hush {
+        speaker: String,
+    },
     /// Write each speaker's recent audio to the data dir, for tuning.
     Dump,
 }
@@ -44,7 +48,7 @@ impl Announce {
             Announce::Volume { speaker, .. } | Announce::Say { speaker, .. } | Announce::Mute { speaker, .. } => {
                 speaker.as_deref().is_none_or(|s| s == name)
             }
-            Announce::HeardWake { speaker, .. } => speaker == name,
+            Announce::HeardWake { speaker, .. } | Announce::Hush { speaker } => speaker == name,
             _ => true,
         }
     }

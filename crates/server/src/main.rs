@@ -4,6 +4,7 @@
 mod api;
 mod archive;
 mod audio;
+mod beam;
 mod brain;
 mod claude;
 mod google;
@@ -12,6 +13,7 @@ mod session;
 mod store;
 mod summary;
 mod voice;
+mod voicetest;
 mod wake;
 
 use std::sync::Arc;
@@ -68,21 +70,24 @@ async fn main() -> Result<()> {
     // audio is kept and transcribed once it's there.
     let asr = std::env::var("ASR_URL").ok().filter(|s| !s.is_empty());
     tracing::info!(recognizer = asr.as_deref().unwrap_or("none"), "transcript");
-    let archive = archive::Archive::start(store.clone(), home.clone(), data.clone(), asr);
+    let archive = archive::Archive::start(store.clone(), home.clone(), data.clone(), asr.clone());
     let summaries = summary::Summarizer::start(store.clone(), claude::Claude::new(env("ANTHROPIC_API_KEY")?));
     archive::Segmenter::new(&models).context("voice detection model")?; // fail at start, not on connect
+    let spotter = wake::Spotter::load(&models).context("wake word model")?;
+    let tests = voicetest::VoiceTests::new(&data, asr, spotter.clone(), store.clone(), home.clone());
     let ctx = Arc::new(session::Ctx {
         data: data.clone(),
         voice_url: env("VOICE_URL")?,
-        spotter: wake::Spotter::load(&models).context("wake word model")?,
+        spotter,
         brain,
         home: home.clone(),
         store: store.clone(),
         archive,
+        tests: tests.clone(),
         models,
     });
     let app = Arc::new(App { token: env("HOMEVOICE_TOKEN")?, ctx });
-    let api = api::Api::new(store, home, google, summaries, data);
+    let api = api::Api::new(store, home, google, summaries, tests, data);
 
     let router = Router::new()
         .route("/health", get(|| async { "ok\n" }))

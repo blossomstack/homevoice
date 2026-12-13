@@ -21,6 +21,7 @@ use crate::google::Google;
 use crate::home::{Announce, Home};
 use crate::store::{Device, Settings, Store};
 use crate::summary::{Summarizer, day_bounds};
+use crate::voicetest::VoiceTests;
 
 const PAIR_TTL: Duration = Duration::from_secs(5 * 60);
 const PAIR_ATTEMPTS: u32 = 5;
@@ -30,6 +31,7 @@ pub struct Api {
     pub home: Arc<Home>,
     pub google: Option<Arc<Google>>,
     pub summaries: Arc<Summarizer>,
+    pub tests: Arc<VoiceTests>,
     pub data: PathBuf,
     pairings: Mutex<HashMap<String, Pairing>>,
 }
@@ -42,8 +44,15 @@ struct Pairing {
 }
 
 impl Api {
-    pub fn new(store: Arc<Store>, home: Arc<Home>, google: Option<Arc<Google>>, summaries: Arc<Summarizer>, data: PathBuf) -> Arc<Self> {
-        Arc::new(Api { store, home, google, summaries, data, pairings: Mutex::default() })
+    pub fn new(
+        store: Arc<Store>,
+        home: Arc<Home>,
+        google: Option<Arc<Google>>,
+        summaries: Arc<Summarizer>,
+        tests: Arc<VoiceTests>,
+        data: PathBuf,
+    ) -> Arc<Self> {
+        Arc::new(Api { store, home, google, summaries, tests, data, pairings: Mutex::default() })
     }
 }
 
@@ -66,6 +75,12 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/api/transcript/search", get(search_transcript))
         .route("/api/transcript/{id}/audio", get(utterance_audio))
         .route("/api/summary", get(get_summary).post(make_summary))
+        .route("/api/voicetests", get(list_voicetests).post(create_voicetest))
+        .route("/api/voicetests/{id}", get(get_voicetest).delete(delete_voicetest))
+        .route("/api/voicetests/{id}/takes/{n}/start", post(start_take))
+        .route("/api/voicetests/{id}/takes/{n}/stop", post(stop_take))
+        .route("/api/voicetests/{id}/takes/{n}/audio", get(take_audio))
+        .route("/api/voicetests/{id}/score", post(score_voicetest))
         .route("/api/devices", get(devices))
         .route("/api/devices/{id}", delete(delete_device))
         .route("/api/calendar", get(calendar))
@@ -545,4 +560,81 @@ mod tests {
     fn tokens_are_stored_hashed() {
         assert_eq!(hash("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
+}
+
+// The voice test (voicetest.rs).
+
+#[derive(Deserialize)]
+struct NewVoiceTest {
+    speaker: Option<String>,
+}
+
+fn bad(e: anyhow::Error) -> Response {
+    err(StatusCode::BAD_REQUEST, "bad_request", format!("{e:#}"))
+}
+
+async fn list_voicetests(State(api): State<Arc<Api>>, headers: HeaderMap) -> ApiResult {
+    device(&api, &headers)?;
+    ok(api.tests.list().map_err(internal)?)
+}
+
+async fn create_voicetest(State(api): State<Arc<Api>>, headers: HeaderMap, Json(body): Json<NewVoiceTest>) -> ApiResult {
+    device(&api, &headers)?;
+    let speakers = api.home.speakers();
+    let Some(speaker) = speakers.iter().find(|s| body.speaker.as_ref().is_none_or(|n| *n == s.name)) else {
+        return Err(err(StatusCode::CONFLICT, "no_speaker", "that speaker isn't connected"));
+    };
+    ok(api.tests.create(speaker.name.clone()).map_err(internal)?)
+}
+
+async fn get_voicetest(State(api): State<Arc<Api>>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    device(&api, &headers)?;
+    ok(api.tests.get(&id).map_err(|e| err(StatusCode::NOT_FOUND, "not_found", format!("{e:#}")))?)
+}
+
+async fn delete_voicetest(State(api): State<Arc<Api>>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    device(&api, &headers)?;
+    api.tests.delete(&id).map_err(bad)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn start_take(State(api): State<Arc<Api>>, headers: HeaderMap, Path((id, n)): Path<(String, usize)>) -> ApiResult {
+    device(&api, &headers)?;
+    let test = api.tests.get(&id).map_err(bad)?;
+    match api.home.speakers().iter().find(|s| s.name == test.speaker) {
+        None => return Err(err(StatusCode::CONFLICT, "no_speaker", format!("{} isn't connected", test.speaker))),
+        Some(s) if s.muted => return Err(err(StatusCode::CONFLICT, "muted", format!("{}'s microphones are off", test.speaker))),
+        Some(_) => {}
+    }
+    api.tests.start(&id, n).map_err(bad)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn stop_take(State(api): State<Arc<Api>>, headers: HeaderMap, Path((id, n)): Path<(String, usize)>) -> ApiResult {
+    device(&api, &headers)?;
+    ok(api.tests.stop(&id, n).map_err(bad)?)
+}
+
+#[derive(Deserialize)]
+struct Variant {
+    variant: Option<String>,
+}
+
+async fn take_audio(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    Path((id, n)): Path<(String, usize)>,
+    Query(q): Query<Variant>,
+) -> ApiResult {
+    device(&api, &headers)?;
+    let tests = api.tests.clone();
+    let variant = q.variant.unwrap_or_else(|| "mix".into());
+    let wav = tokio::task::spawn_blocking(move || tests.audio(&id, n, &variant)).await.map_err(|e| internal(e.into()))?.map_err(bad)?;
+    Ok(([(header::CONTENT_TYPE, "audio/wav")], wav).into_response())
+}
+
+async fn score_voicetest(State(api): State<Arc<Api>>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    device(&api, &headers)?;
+    api.tests.score(&id).map_err(bad)?;
+    Ok(StatusCode::ACCEPTED.into_response())
 }

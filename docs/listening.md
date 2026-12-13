@@ -104,6 +104,13 @@ Capture improvements, most promising first; all need real recordings to judge:
 3. **Keep 24-bit samples to the server** (the client cuts to 16 bits); minor, since the noise floor sits far above 16-bit quantization.
 4. **A short calibration recording:** the app shows sentences to read at a few spots in the room while the speaker records all raw channels. That gives the real-room test set every decision above is waiting for.
 
+#### Measured 2026-12-13
+
+- **PGA writes don't take.** `0x1903e` is logged as "Write 0x3e to REG:0x90" on either chip, but reading back seconds later gives 0x2e again and no slot's level moves (probed one register at a time, mid-recording). Gain is not the bottleneck anyway: the room sits 35-45 dB above the empty slots. Dropped.
+- **MVDR beamforming on a real 12 s room recording** (TV/room noise, a synthetic talker added): 2-3 dB less noise overall, because most of this room's noise is below 300 Hz where four close mics can't steer, but **5-7 dB less in 300-1000 Hz and ~4.5 dB in 1-4 kHz**, the band speech recognition lives on. A TV playing from one spot should do better than this mostly diffuse noise.
+- The speaker now sends all four mics + loopback (5 channels); the server mixes them for live listening as before. The app's **voice test** (Home → Voice test) records the reading at four stations (close, across the room, TV on, while Potato talks) and scores five ways of processing each take with Qwen3-ASR and the wake word: today's cleanup, plain mics, echo cancel only, MVDR, MVDR + cleanup. The winner goes live next.
+- A Sonos/Apple TV playing in the room can't be tapped in software (Sonos has no output stream). An HDMI audio extractor into a USB sound card would give a reference for echo cancellation, but its clock and delay differ from the speaker's mics; beamforming toward/away from fixed spots comes first.
+
 ### Recommendation, revised
 
 - Wake word 小土豆: the keyword spotter on the CPU (2.7% of a core, 0.42 s), plus a second chance from the transcript of each utterance.

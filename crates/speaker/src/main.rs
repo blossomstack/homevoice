@@ -141,7 +141,7 @@ async fn session(
                 local.mute.set(!local.mute.on.get());
             }
         }
-        let hello = serde_json::json!({"type": "hello", "name": args.name, "muted": local.mute.on.get()});
+        let hello = serde_json::json!({"type": "hello", "name": args.name, "muted": local.mute.on.get(), "channels": capture::CHANNELS});
         tx.send(Message::text(hello.to_string())).await?;
         loop {
             tokio::select! {
