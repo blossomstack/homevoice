@@ -1,7 +1,7 @@
 //! End-to-end check without a person in the room: plays a 16 kHz mono WAV into the
 //! server as a speaker's mics (silent loopback), then saves what the server sends back.
 //!
-//!   say -o /tmp/q.aiff "Hey Jarvis. What is twelve times seven?"
+//!   say -v Tingting -o /tmp/q.aiff "小土豆。十二乘以七是多少？"
 //!   afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/q.aiff /tmp/q.wav
 //!   HOMEVOICE_TOKEN=… cargo run --example fake_speaker -- ws://host:8795/speaker /tmp/q.wav /tmp/reply.wav
 

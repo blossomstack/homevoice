@@ -1,4 +1,4 @@
-//! homevoice server: the family's voice assistant "Jarvis", for speakers on the LAN.
+//! homevoice server: the family's voice assistant 小土豆 (Potato), for speakers on the LAN.
 //! See PROTOCOL.md (speaker ↔ server) and README.md.
 
 mod api;
@@ -61,12 +61,11 @@ async fn main() -> Result<()> {
     let ctx = Arc::new(session::Ctx {
         data: data.clone(),
         voice_url: env("VOICE_URL")?,
-        models: env_or("HOMEVOICE_MODELS", "/models").into(),
+        spotter: wake::Spotter::load(std::path::Path::new(&env_or("HOMEVOICE_MODELS", "/models"))).context("wake word model")?,
         brain,
         home: home.clone(),
         store: store.clone(),
     });
-    wake::Wake::new(&ctx.models, store.wake_threshold(), "check").context("wake word models")?; // fail at start, not on connect
     let app = Arc::new(App { token: env("HOMEVOICE_TOKEN")?, ctx });
     let api = api::Api::new(store, home, google, data);
 

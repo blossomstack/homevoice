@@ -1,5 +1,5 @@
 //! What the server keeps between restarts, in one SQLite file on the data volume:
-//! settings, what Jarvis remembers, the conversation log, paired phones and the
+//! settings, what Potato remembers, the conversation log, paired phones and the
 //! family's Google Calendar accounts.
 
 use std::path::Path;
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     /// 0.6-1.2, 1.0 = the voice's own pace.
     pub speaking_speed: f64,
-    /// Wake word score to act on (0-1): lower wakes more easily, and falsely more often.
+    /// The keyword spotter's trigger threshold (0-1): lower wakes more easily, and falsely more often.
     pub wake_threshold: f64,
     pub model: String,
     pub effort: String,
@@ -29,7 +29,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             speaking_speed: 0.9,
-            wake_threshold: 0.35,
+            wake_threshold: 0.25,
             model: "claude-opus-5-5".into(),
             effort: "low".into(),
             location: String::new(),
@@ -158,7 +158,7 @@ impl Store {
         Ok(next)
     }
 
-    // What Jarvis remembers.
+    // What Potato remembers.
 
     pub fn notes(&self) -> Result<Vec<Note>> {
         let db = self.db.lock().unwrap();

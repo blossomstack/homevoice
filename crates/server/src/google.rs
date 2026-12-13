@@ -1,5 +1,5 @@
 //! Google Calendar for the family: each person connects their Google account once
-//! (OAuth web flow, from the app); Jarvis then reads everyone's events and adds new ones.
+//! (OAuth web flow, from the app); Potato then reads everyone's events and adds new ones.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
