@@ -682,6 +682,27 @@ pub fn has_wake_phrase(text: &str) -> bool {
     NAMES.iter().any(|n| text.contains(n))
 }
 
+/// The two-pass rule: plain recognition has the wake phrase, or recognition told to expect
+/// "小土豆" reads "小土豆, <request>" where the plain one read "<a short mishearing><request>".
+/// Context alone invents the name on short or unclear audio ("嗯。" → "小土豆。"); requiring
+/// the request to match keeps only the real ones.
+pub fn two_pass_wake(plain: &str, biased: &str) -> bool {
+    if has_wake_phrase(plain) {
+        return true;
+    }
+    let keep = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let (p, b) = (keep(plain), keep(biased));
+    let Some(rest) = b.strip_prefix("小土豆") else { return false };
+    // A real request after the name; two characters ("你看") came out of thin air once.
+    if rest.chars().count() < 3 {
+        return false;
+    }
+    match p.strip_suffix(rest) {
+        Some(mangled) => mangled.chars().count() <= 3,
+        None => false,
+    }
+}
+
 /// What follows the wake phrase in a transcript; None when nothing does.
 fn after_wake_phrase(text: &str) -> Option<String> {
     let (i, n) = NAMES.iter().filter_map(|n| text.find(n).map(|i| (i, n))).min_by_key(|(i, _)| *i)?;

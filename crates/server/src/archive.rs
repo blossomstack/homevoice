@@ -19,6 +19,9 @@ use crate::audio::{MIC_RATE, wav};
 use crate::home::{Announce, Home};
 use crate::store::Store;
 
+/// What the second recognition pass is told to expect.
+const WAKE_WORDS: &str = "小土豆";
+
 /// One utterance cut out by voice detection.
 pub struct Clip {
     pub speaker: String,
@@ -90,24 +93,35 @@ impl Worker {
         std::fs::write(&path, encode_ogg_opus(&clip.pcm)?)?;
         let id = self.store.add_utterance(&clip.speaker, "room", clip.start_ms, end_ms, None, Some(&rel))?;
         let Some(asr) = &self.asr else { return Ok(()) };
-        let text = match transcribe(&self.http, asr, &clip.pcm).await {
+        // Two passes at once (the recognizer has two slots): plain, and told to expect the
+        // wake phrase, which it otherwise often hears as 小朋友 or 小度.
+        let (plain, expecting) =
+            tokio::join!(transcribe(&self.http, asr, &clip.pcm), transcribe_expecting(&self.http, asr, &clip.pcm, Some(WAKE_WORDS)));
+        let plain = match plain {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!("transcribe: {e:#}; kept for later");
                 return Ok(());
             }
         };
+        let expecting = expecting.unwrap_or_default();
         // Its own voice leaking past the echo canceller isn't something anyone said.
-        let text = match &clip.echo_ref {
-            Some(said) if !text.is_empty() && crate::session::echo_of(&text, said) => String::new(),
-            _ => text,
-        };
+        if let Some(said) = &clip.echo_ref
+            && !plain.is_empty()
+            && crate::session::echo_of(&plain, said)
+        {
+            self.store.set_utterance_text(id, "")?;
+            return Ok(());
+        }
+        let woke = crate::session::two_pass_wake(&plain, &expecting);
+        // When only the second pass heard the name, it read the sentence right.
+        let text = if woke && !crate::session::has_wake_phrase(&plain) { expecting } else { plain };
         self.store.set_utterance_text(id, &text)?;
         if !text.is_empty() {
             tracing::debug!(%text, "transcribed");
-            if crate::session::has_wake_phrase(&text) {
-                self.home.announce(Announce::HeardWake { speaker: clip.speaker, text, start_ms: clip.start_ms, end_ms });
-            }
+        }
+        if woke {
+            self.home.announce(Announce::HeardWake { speaker: clip.speaker, text, start_ms: clip.start_ms, end_ms });
         }
         Ok(())
     }
@@ -163,12 +177,20 @@ fn sanitize(s: &str) -> String {
 
 /// Sends one utterance to the recognizer; returns its text ("" for no speech).
 pub async fn transcribe(http: &reqwest::Client, base: &str, pcm: &[i16]) -> Result<String> {
+    transcribe_expecting(http, base, pcm, None).await
+}
+
+/// The same, told to expect `words` (Qwen3-ASR takes them as a system message). It then
+/// hears them even where they weren't said: see `session::two_pass_wake`.
+pub async fn transcribe_expecting(http: &reqwest::Client, base: &str, pcm: &[i16], words: Option<&str>) -> Result<String> {
     let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
     let audio = B64.encode(wav(&bytes, MIC_RATE as u32, 1));
-    let body = json!({
-        "messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": audio, "format": "wav"}}]}],
-        "temperature": 0,
-    });
+    let mut messages = Vec::new();
+    if let Some(w) = words {
+        messages.push(json!({"role": "system", "content": w}));
+    }
+    messages.push(json!({"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": audio, "format": "wav"}}]}));
+    let body = json!({"messages": messages, "temperature": 0});
     let resp = http.post(format!("{}/v1/chat/completions", base.trim_end_matches('/'))).json(&body).send().await.context("recognizer")?;
     if !resp.status().is_success() {
         bail!("recognizer {}: {}", resp.status(), resp.text().await.unwrap_or_default());

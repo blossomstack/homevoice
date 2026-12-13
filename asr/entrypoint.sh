@@ -21,4 +21,6 @@ fetch() { # file, sha256 (empty = unchecked)
 mkdir -p "$MODEL_DIR"
 fetch "$m" "$m_sha"
 fetch "$p" "$p_sha"
-exec llama-server -m "$MODEL_DIR/$m" --mmproj "$MODEL_DIR/$p" -ngl 99 --host 0.0.0.0 --port 8080 -c 4096 --temp 0
+# Two slots (each half of -c): a live wake check never waits behind a long batch
+# (the voice test scoring, the retry sweep).
+exec llama-server -m "$MODEL_DIR/$m" --mmproj "$MODEL_DIR/$p" -ngl 99 --host 0.0.0.0 --port 8080 -c 4096 -np 2 --temp 0
