@@ -147,10 +147,29 @@ impl Worker {
         if !text.is_empty() {
             tracing::debug!(%text, "transcribed");
         }
+        self.keep_for_training(&clip, &day, woke, &text);
         if woke {
             self.home.announce(Announce::HeardWake { speaker: clip.speaker, text, start_ms: clip.start_ms, end_ms });
         }
         Ok(())
+    }
+
+    /// Lossless copies for training our own wake-word model on the speaker's real audio:
+    /// every utterance that woke Potato, and one in ten of the rest (what must not wake
+    /// it). `<data>/wakeclips/<day>/<start_ms>-{wake,other}.wav`, with the text beside it.
+    fn keep_for_training(&self, clip: &Clip, day: &str, woke: bool, text: &str) {
+        if !woke && !rand::random::<u32>().is_multiple_of(10) {
+            return;
+        }
+        let dir = self.data.join("wakeclips").join(day);
+        let stem = dir.join(format!("{}-{}", clip.start_ms, if woke { "wake" } else { "other" }));
+        let bytes: Vec<u8> = clip.pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let saved = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(stem.with_extension("wav"), wav(&bytes, MIC_RATE as u32, 1)))
+            .and_then(|_| std::fs::write(stem.with_extension("txt"), text));
+        if let Err(e) = saved {
+            tracing::warn!("wake clip {}: {e}", stem.display());
+        }
     }
 
     /// Retries transcription the recognizer missed and expires old audio.

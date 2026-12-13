@@ -414,6 +414,8 @@ async fn delete_transcript(State(api): State<Arc<Api>>, headers: HeaderMap, Quer
     for f in &files {
         let _ = std::fs::remove_file(api.data.join(f));
     }
+    // The wake-word training copies of that day go too (archive::keep_for_training).
+    let _ = std::fs::remove_dir_all(api.data.join("wakeclips").join(&day));
     tracing::info!(%day, files = files.len(), "transcript day deleted");
     ok(json!({"deleted_audio": files.len()}))
 }
