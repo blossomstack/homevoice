@@ -19,6 +19,7 @@ const LABEL: &str = "小土豆";
 const COOLDOWN: usize = 20;
 
 /// The loaded model, shared by every speaker.
+#[derive(Clone)]
 pub struct Spotter(Arc<KeywordSpotter>);
 
 impl Spotter {
@@ -114,8 +115,7 @@ mod tests {
         let mut heard = false;
         for c in pcm.chunks(1600) {
             let audio: Vec<i16> = if through_frontend {
-                let stereo: Vec<u8> = c.iter().flat_map(|s| [s.to_le_bytes(), [0, 0]]).flatten().collect();
-                front.process(&stereo)
+                front.process(c, &vec![0; c.len()])
             } else {
                 c.to_vec()
             };

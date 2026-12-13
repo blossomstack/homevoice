@@ -1,5 +1,5 @@
 //! End-to-end check without a person in the room: plays a 16 kHz mono WAV into the
-//! server as a speaker's mics (silent loopback), then saves what the server sends back.
+//! server as a speaker's four mics (silent loopback), then saves what the server sends back.
 //!
 //!   say -v Tingting -o /tmp/q.aiff "小土豆。十二乘以七是多少？"
 //!   afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/q.aiff /tmp/q.wav
@@ -25,7 +25,7 @@ async fn main() -> anyhow::Result<()> {
     req.headers_mut().insert("authorization", format!("Bearer {}", std::env::var("HOMEVOICE_TOKEN")?).parse()?);
     let (ws, _) = tokio_tungstenite::connect_async(req).await?;
     let (mut tx, mut rx) = ws.split();
-    tx.send(Message::text(r#"{"type":"hello","name":"fake"}"#)).await?;
+    tx.send(Message::text(r#"{"type":"hello","name":"fake","channels":5}"#)).await?;
 
     let mut reply: Vec<u8> = Vec::new();
     let mut chunks = mic.chunks(1600);
@@ -34,8 +34,8 @@ async fn main() -> anyhow::Result<()> {
         tokio::select! {
             _ = tick.tick() => {
                 let Some(c) = chunks.next() else { break };
-                let stereo: Vec<u8> = c.iter().flat_map(|s| [s.to_le_bytes(), [0, 0]]).flatten().collect();
-                tx.send(Message::binary(stereo)).await?;
+                let frames: Vec<u8> = c.iter().flat_map(|s| [s.to_le_bytes(), s.to_le_bytes(), s.to_le_bytes(), s.to_le_bytes(), [0, 0]]).flatten().collect();
+                tx.send(Message::binary(frames)).await?;
             }
             m = rx.next() => match m {
                 Some(Ok(Message::Binary(b))) => reply.extend_from_slice(&b),

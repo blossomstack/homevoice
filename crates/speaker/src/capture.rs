@@ -17,8 +17,11 @@ const CHUNK_FRAMES: usize = RATE / 10; // 100 ms
 const SLOTS: usize = 8;
 const LEARN_CHUNKS: usize = 5; // 500 ms to find the mics, sent as nothing
 
-/// Runs forever on its own thread: emits 100 ms chunks of PCM16 LE stereo 16 kHz,
-/// channel 0 = the 4 mics mixed, channel 1 = the loopback. Drops chunks nobody takes.
+/// Channels sent: the 4 mics, then the loopback. The server mixes and beamforms.
+pub const CHANNELS: usize = 5;
+
+/// Runs forever on its own thread: emits 100 ms chunks of PCM16 LE 16 kHz with
+/// [`CHANNELS`] interleaved. Drops chunks nobody takes.
 pub fn spawn(out: mpsc::Sender<Vec<u8>>) {
     thread::spawn(move || {
         loop {
@@ -70,12 +73,11 @@ fn read(mut r: impl Read, out: &mpsc::Sender<Vec<u8>>) -> std::io::Result<()> {
             }
             continue;
         }
-        let mut chunk = Vec::with_capacity(CHUNK_FRAMES * 4);
+        let mut chunk = Vec::with_capacity(CHUNK_FRAMES * CHANNELS * 2);
         for f in 0..CHUNK_FRAMES {
-            let mic: i32 = (0..4).map(|i| slot(f, (first + i) % SLOTS)).sum::<i32>() / 4;
-            let reference = slot(f, (first + 4) % SLOTS);
-            chunk.extend_from_slice(&(mic as i16).to_le_bytes());
-            chunk.extend_from_slice(&(reference as i16).to_le_bytes());
+            for c in 0..CHANNELS {
+                chunk.extend_from_slice(&(slot(f, (first + c) % SLOTS) as i16).to_le_bytes());
+            }
         }
         let _ = out.try_send(chunk); // full = disconnected or slow: stale audio is useless
     }

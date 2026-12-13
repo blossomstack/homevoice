@@ -7,21 +7,52 @@ pub const MIC_RATE: usize = 16_000;
 pub const PLAY_RATE: usize = 24_000;
 const FRAME: usize = MIC_RATE / 100; // WebRTC processing works on 10 ms frames
 
-/// Cleans the speaker's mic mix with WebRTC's AEC3, noise suppression and AGC2.
+/// One chunk from the speaker split into its channels: the mics (one or four) and the
+/// loopback of its own output, which is always the last channel.
+pub struct Channels {
+    pub mics: Vec<Vec<i16>>,
+    pub loopback: Vec<i16>,
+}
+
+impl Channels {
+    pub fn split(chunk: &[u8], channels: usize) -> Self {
+        let channels = channels.max(2);
+        let samples: Vec<i16> = chunk.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+        let frames = samples.len() / channels;
+        let column = |c: usize| (0..frames).map(|f| samples[f * channels + c]).collect::<Vec<_>>();
+        Channels { mics: (0..channels - 1).map(column).collect(), loopback: column(channels - 1) }
+    }
+
+    pub fn mix(&self) -> Vec<i16> {
+        crate::beam::mix(&self.mics)
+    }
+}
+
+/// Cleans the speaker's mics with WebRTC's AEC3, noise suppression and AGC2.
 ///
-/// The speaker sends its own output (the AC108 loopback slot) as channel 1, captured in
-/// the same frame as the mics, so the echo reference is already time-aligned.
+/// The speaker sends its own output (the AC108 loopback slot) as the last channel,
+/// captured in the same frame as the mics, so the echo reference is already time-aligned.
 pub struct Frontend {
     apm: AudioProcessing,
 }
 
 impl Frontend {
+    /// Echo cancellation, noise suppression and gain: what Potato listens to.
     pub fn new() -> Self {
+        Self::with(true)
+    }
+
+    /// Echo cancellation only (and the high-pass filter), for comparing in the voice test.
+    pub fn echo_only() -> Self {
+        Self::with(false)
+    }
+
+    fn with(cleanup: bool) -> Self {
         let config = Config {
             high_pass_filter: Some(HighPassFilter::default()),
             echo_canceller: Some(EchoCanceller::default()),
-            noise_suppression: Some(NoiseSuppression::default()),
-            gain_controller2: Some(GainController2::default()),
+            noise_suppression: cleanup.then(NoiseSuppression::default),
+            gain_controller2: cleanup.then(GainController2::default),
             ..Default::default()
         };
         let mut apm = AudioProcessing::builder()
@@ -33,21 +64,16 @@ impl Frontend {
         Frontend { apm }
     }
 
-    /// PCM16 LE stereo [mics, loopback] in, cleaned mono out.
-    pub fn process(&mut self, chunk: &[u8]) -> Vec<i16> {
-        let samples: Vec<i16> = chunk.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
-        let frames = samples.len() / 2;
+    /// The mic signal and the loopback (same length) in, cleaned mono out.
+    pub fn process(&mut self, mic: &[i16], reference: &[i16]) -> Vec<i16> {
+        let frames = mic.len().min(reference.len());
         let mut out = Vec::with_capacity(frames);
-        let (mut mic, mut reference) = (vec![0i16; FRAME], vec![0i16; FRAME]);
         let mut scratch = vec![0i16; FRAME];
         let mut clean = vec![0i16; FRAME];
         for start in (0..frames - frames % FRAME).step_by(FRAME) {
-            for i in 0..FRAME {
-                mic[i] = samples[(start + i) * 2];
-                reference[i] = samples[(start + i) * 2 + 1];
-            }
-            if self.apm.process_render_i16(&reference, &mut scratch).is_err() || self.apm.process_capture_i16(&mic, &mut clean).is_err() {
-                clean.copy_from_slice(&mic);
+            let (m, r) = (&mic[start..start + FRAME], &reference[start..start + FRAME]);
+            if self.apm.process_render_i16(r, &mut scratch).is_err() || self.apm.process_capture_i16(m, &mut clean).is_err() {
+                clean.copy_from_slice(m);
             }
             out.extend_from_slice(&clean);
         }

@@ -9,6 +9,8 @@ struct HomeView: View {
     @State private var error: String?
     @State private var player: AVAudioPlayer?
     @State private var playing: String?
+    // Debug screenshots: `-hvVoiceTest <id>` opens that voice test.
+    @State private var showTests = UserDefaults.standard.string(forKey: "hvVoiceTest") != nil
 
     var body: some View {
         NavigationStack {
@@ -78,9 +80,19 @@ struct HomeView: View {
                 } footer: {
                     Text("Times Potato woke up but heard no request: a false wake, or a question it missed. Play one to hear which.")
                 }
+                Section {
+                    NavigationLink {
+                        VoiceTestsView()
+                    } label: {
+                        Label("Voice test", systemImage: "waveform.badge.mic")
+                    }
+                } footer: {
+                    Text("Read a few sentences around the room to see how well Potato hears you, and which kind of sound cleanup works best here.")
+                }
                 ErrorBanner(message: error)
             }
             .navigationTitle("Potato")
+            .navigationDestination(isPresented: $showTests) { VoiceTestsView() }
             .refreshable { await load() }
             .task {
                 while !Task.isCancelled {

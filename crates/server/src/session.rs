@@ -38,6 +38,7 @@ pub struct Ctx {
     pub home: Arc<Home>,
     pub store: Arc<Store>,
     pub archive: Arc<crate::archive::Archive>,
+    pub tests: Arc<crate::voicetest::VoiceTests>,
     pub models: PathBuf,
 }
 
@@ -108,6 +109,8 @@ struct Session {
     registered: bool,
     /// The speaker's microphones are off: nothing is heard, nothing is kept.
     muted: bool,
+    /// Channels per audio frame: the mics, then the loopback (PROTOCOL.md).
+    channels: usize,
 }
 
 impl Session {
@@ -140,6 +143,7 @@ impl Session {
             recent: Recent::default(),
             registered: false,
             muted: false,
+            channels: 2,
         })
     }
 
@@ -162,6 +166,7 @@ impl Session {
                     Ok(Announce::Say { text, .. }) => self.announce(text, None).await?,
                     Ok(Announce::Mute { muted, .. }) => self.send_json(json!({"type": "mute", "muted": muted})).await?,
                     Ok(Announce::Volume { value, .. }) => self.send_json(json!({"type": "volume", "value": value})).await?,
+                    Ok(Announce::Hush { .. }) => self.stop_reply().await?,
                     Ok(Announce::Dump) => self.recent.dump(&self.ctx.data, &self.name, usize::MAX),
                     Ok(Announce::HeardWake { text, start_ms, end_ms, .. }) => self.heard_wake(text, start_ms, end_ms).await?,
                     Err(_) => {}
@@ -175,13 +180,17 @@ impl Session {
         if self.muted {
             return Ok(()); // the speaker sends nothing while muted; a stray chunk is dropped too
         }
-        let clean = self.front.process(chunk);
-        self.recent.push(chunk, &clean);
+        let ch = audio::Channels::split(chunk, self.channels);
+        let raw = ch.mix();
+        let clean = self.front.process(&raw, &ch.loopback);
+        self.recent.push(chunk, self.channels, &clean);
+        if self.ctx.tests.feed(&self.name, chunk, self.channels) {
+            return Ok(()); // someone reading the voice test's script: not for Potato, not for the transcript
+        }
         let threshold = self.ctx.store.wake_threshold();
         self.wake.set_threshold(threshold);
         self.wake_raw.set_threshold(threshold);
         let mut woke = self.wake.feed(&clean)?;
-        let raw: Vec<i16> = chunk.as_chunks::<4>().0.iter().map(|f| i16::from_le_bytes([f[0], f[1]])).collect();
         if self.reply.is_none() {
             woke |= self.wake_raw.feed(&raw)?;
         }
@@ -261,11 +270,12 @@ impl Session {
             Some("hello") => {
                 self.name = v["name"].as_str().unwrap_or("speaker").to_string();
                 self.muted = v["muted"].as_bool().unwrap_or(false);
+                self.channels = v["channels"].as_u64().map_or(2, |c| c.clamp(2, 8) as usize);
                 let volume = self.ctx.store.settings().default_volume;
                 self.ctx.home.speaker_connected(&self.name, volume, self.muted);
                 self.registered = true;
                 self.send_json(json!({"type": "volume", "value": volume})).await?;
-                tracing::info!(speaker = %self.name, muted = self.muted, "connected");
+                tracing::info!(speaker = %self.name, muted = self.muted, channels = self.channels, "connected");
             }
             Some("muted") => {
                 let muted = v["muted"].as_bool().unwrap_or(false);
@@ -768,16 +778,21 @@ mod tests {
 #[derive(Default)]
 struct Recent {
     raw: std::collections::VecDeque<u8>,
+    channels: usize,
     clean: std::collections::VecDeque<i16>,
 }
 
 impl Recent {
     const SECS: usize = 20;
 
-    fn push(&mut self, raw: &[u8], clean: &[i16]) {
+    fn push(&mut self, raw: &[u8], channels: usize, clean: &[i16]) {
+        if channels != self.channels {
+            self.raw.clear();
+            self.channels = channels;
+        }
         self.raw.extend(raw);
         self.clean.extend(clean);
-        let (r, c) = (audio::MIC_RATE * 4 * Self::SECS, audio::MIC_RATE * Self::SECS);
+        let (r, c) = (audio::MIC_RATE * 2 * channels * Self::SECS, audio::MIC_RATE * Self::SECS);
         while self.raw.len() > r {
             self.raw.drain(..self.raw.len() - r);
         }
@@ -796,7 +811,7 @@ impl Recent {
         let stamp = jiff::Timestamp::now().as_second();
         let raw: Vec<u8> = self.raw.iter().copied().collect();
         let clean: Vec<u8> = self.clean.iter().flat_map(|s| s.to_le_bytes()).collect();
-        for (suffix, channels, pcm) in [("raw", 2, raw), ("clean", 1, clean)] {
+        for (suffix, channels, pcm) in [("raw", self.channels as u16, raw), ("clean", 1, clean)] {
             let path = dir.join(format!("{name}-{stamp}-{suffix}.wav"));
             if let Err(e) = std::fs::write(&path, audio::wav(&pcm, audio::MIC_RATE as u32, channels)) {
                 tracing::warn!("dump {}: {e}", path.display());
