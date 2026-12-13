@@ -114,11 +114,7 @@ mod tests {
         let mut front = Frontend::new();
         let mut heard = false;
         for c in pcm.chunks(1600) {
-            let audio: Vec<i16> = if through_frontend {
-                front.process(c, &vec![0; c.len()])
-            } else {
-                c.to_vec()
-            };
+            let audio: Vec<i16> = if through_frontend { front.process(c, &vec![0; c.len()]) } else { c.to_vec() };
             heard |= w.feed(&audio).unwrap();
         }
         heard

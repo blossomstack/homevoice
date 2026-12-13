@@ -153,8 +153,11 @@ fn mat_vec(a: &[Vec<C>], v: &[C]) -> Vec<C> {
 /// Gauss-Jordan with partial pivoting.
 fn invert(a: &[Vec<C>]) -> Option<Vec<Vec<C>>> {
     let m = a.len();
-    let mut aug: Vec<Vec<C>> =
-        a.iter().enumerate().map(|(i, row)| row.iter().copied().chain((0..m).map(|j| C::new((i == j) as u8 as f64, 0.0))).collect()).collect();
+    let mut aug: Vec<Vec<C>> = a
+        .iter()
+        .enumerate()
+        .map(|(i, row)| row.iter().copied().chain((0..m).map(|j| C::new((i == j) as u8 as f64, 0.0))).collect())
+        .collect();
     for col in 0..m {
         let pivot = (col..m).max_by(|&x, &y| aug[x][col].norm().total_cmp(&aug[y][col].norm()))?;
         if aug[pivot][col].norm() < 1e-300 {

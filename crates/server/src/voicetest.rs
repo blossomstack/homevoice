@@ -366,7 +366,8 @@ impl VoiceTests {
         let mut variants: Vec<VariantScore> = VARIANTS
             .iter()
             .map(|(name, label)| {
-                let pick = |n: usize| -> &Heard { takes.iter().find(|t| t.n == n).unwrap().heard.iter().find(|h| h.variant == *name).unwrap() };
+                let pick =
+                    |n: usize| -> &Heard { takes.iter().find(|t| t.n == n).unwrap().heard.iter().find(|h| h.variant == *name).unwrap() };
                 let rate = |ns: &[usize]| {
                     let (e, w) = ns.iter().map(|&n| pick(n)).fold((0, 0), |(e, w), h| (e + h.errors, w + h.words));
                     e as f64 / w.max(1) as f64
