@@ -5,10 +5,12 @@
 #
 # The LX01 has two slots (kernel1+rootfs1, kernel2+rootfs2). This writes the slot that
 # is NOT running, copies the running kernel next to it (the rootfs's kernel modules
-# must match), verifies both by reading them back, then does what Xiaomi's own updater
-# does: `write_misc -o 1` and reboot. The bootloader switches slots; the new system
-# marks itself good at the end of boot (aw_upgrade_autorun), and a slot that never
-# gets there is counted failed and the bootloader falls back to the last good one.
+# must match), verifies both by reading them back, checks the written slot holds this
+# machine's SSH key, then asks the bootloader to switch: it boots the slot opposite
+# boot_rootfs only when ota_reboot=1 and boot_status=1 (tested 2026-12-13; it never
+# falls back by itself). The new system arms its own switch back as it starts and
+# disarms only once SSH and the server connection work (homevoice-bootcheck.sh), so
+# a broken image returns to this slot after 3 minutes, or when the speaker is replugged.
 set -eu
 
 img=$1 host=${2:-lx01}
@@ -51,7 +53,8 @@ k2=$(q "md5sum /dev/by-name/kernel$new" | cut -d' ' -f1)
 [ "$k1" = "$k2" ] || { echo "kernel$new copy mismatch" >&2; exit 1; }
 echo "kernel$new copied from kernel$cur and verified"
 
-q 'write_misc -o 1 && sync'
+# boot_rootfs = the running slot ("0" = slot 1), so "opposite" is the new one.
+q "write_misc -b 1 -o 1 -r $((cur - 1)) -l $((cur - 1)) && sync"
 echo "rebooting into slot $new"
 q 'reboot' || true
 sleep 20
