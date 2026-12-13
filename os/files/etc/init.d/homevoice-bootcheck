@@ -1,0 +1,11 @@
+#!/bin/sh /etc/rc.common
+# Replaces Xiaomi's aw_upgrade_autorun. Runs right after /etc/init.d/boot makes the
+# /dev/by-name links: a new slot arms its fallback before anything else can hang, then
+# checks in the background that the speaker can still be reached
+# (see /sbin/homevoice-bootcheck.sh).
+
+START=12
+
+start() {
+	/sbin/homevoice-bootcheck.sh
+}

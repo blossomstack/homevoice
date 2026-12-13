@@ -44,6 +44,20 @@ ln -sf ../init.d/homevoice "$root/etc/rc.d/K10homevoice"
 install -m 644 "$here/files/etc/banner" "$root/etc/banner"
 install -m 600 "$keys" "$root/etc/dropbear/authorized_keys"
 
+# The boot marker: Xiaomi's marks every boot good at the end; ours arms a switch back
+# when a new slot starts and marks it good only once SSH and the server connection work,
+# so a broken image falls back instead of sticking (files/sbin/homevoice-bootcheck.sh).
+[ -e "$root/etc/rc.d/S99aw_upgrade_autorun" ] || { echo "no S99aw_upgrade_autorun in this image" >&2; exit 1; }
+rm -f "$root/etc/rc.d/S99aw_upgrade_autorun"
+install -m 755 "$here/files/sbin/homevoice-bootcheck.sh" "$root/sbin/homevoice-bootcheck.sh"
+install -m 755 "$here/files/etc/init.d/homevoice-bootcheck" "$root/etc/init.d/homevoice-bootcheck"
+ln -sf ../init.d/homevoice-bootcheck "$root/etc/rc.d/S12homevoice-bootcheck"
+# DRILL=1 builds an image that never counts as healthy, to prove the fallback works.
+if [ "${DRILL:-0}" = 1 ]; then
+	touch "$root/etc/homevoice-drill"
+	echo "DRILL image: it will never mark itself good" >&2
+fi
+
 rm -f "$out"
 mksquashfs "$root" "$out" -comp xz -b 262144 -all-root -noappend -quiet
 size=$(stat -c %s "$out")
