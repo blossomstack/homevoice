@@ -546,29 +546,11 @@ mod echo {
     }
 }
 
-/// The two-pass rule: plain recognition has the wake phrase, or recognition told to expect
-/// "小土豆" reads "小土豆, <request>" where the plain one read "<a short mishearing><request>".
-/// Context alone invents the name on short or unclear audio ("嗯。" → "小土豆。"); requiring
-/// the request to match keeps only the real ones.
-pub fn two_pass_wake(plain: &str, biased: &str) -> bool {
-    if has_wake(plain) {
-        return true;
-    }
-    let keep = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-    let (p, b) = (keep(plain), keep(biased));
-    let Some(rest) = b.strip_prefix("小土豆") else { return false };
-    if rest.chars().count() < 2 {
-        return false;
-    }
-    match p.strip_suffix(rest) {
-        Some(mangled) => mangled.chars().count() <= 3,
-        None => false,
-    }
-}
-
 #[cfg(test)]
 mod two_pass {
     use super::*;
+
+    use crate::session::two_pass_wake;
 
     #[test]
     fn keeps_misheard_names_and_drops_invented_ones() {
