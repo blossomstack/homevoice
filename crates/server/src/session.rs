@@ -37,6 +37,8 @@ pub struct Ctx {
     pub brain: Arc<Brain>,
     pub home: Arc<Home>,
     pub store: Arc<Store>,
+    pub archive: Arc<crate::archive::Archive>,
+    pub models: PathBuf,
 }
 
 enum Phase {
@@ -89,6 +91,8 @@ struct Session {
     /// The last reply's text and when it stopped playing, to tell its echo from people.
     last_said: Option<(String, Instant)>,
     last_wake: Option<Instant>, // both detectors hear the same phrase: one wake per 2 s
+    last_wake_ms: i64,
+    segmenter: crate::archive::Segmenter,
     heard_since_wake: bool,
     phase: Phase,
     listener: Option<Listener>,
@@ -119,6 +123,8 @@ impl Session {
             last_said: None,
             last_wake: None,
             heard_since_wake: true,
+            last_wake_ms: 0,
+            segmenter: crate::archive::Segmenter::new(&ctx.models)?,
             announce: ctx.home.subscribe(),
             ctx,
             name: "speaker".into(),
@@ -157,6 +163,7 @@ impl Session {
                     Ok(Announce::Mute { muted, .. }) => self.send_json(json!({"type": "mute", "muted": muted})).await?,
                     Ok(Announce::Volume { value, .. }) => self.send_json(json!({"type": "volume", "value": value})).await?,
                     Ok(Announce::Dump) => self.recent.dump(&self.ctx.data, &self.name, usize::MAX),
+                    Ok(Announce::HeardWake { text, start_ms, end_ms, .. }) => self.heard_wake(text, start_ms, end_ms).await?,
                     Err(_) => {}
                 },
                 _ = tick.tick() => self.on_tick().await?,
@@ -184,12 +191,53 @@ impl Session {
         self.preroll.extend(&clean);
         let extra = self.preroll.len().saturating_sub(PREROLL);
         self.preroll.drain(..extra);
+        if self.ctx.store.settings().archive {
+            for (start_ms, pcm) in self.segmenter.feed(&clean) {
+                let echo_ref = self.echo_text();
+                self.ctx.archive.add(crate::archive::Clip { speaker: self.name.clone(), start_ms, pcm, echo_ref });
+            }
+        }
         if woke && self.last_wake.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             self.last_wake = Some(Instant::now());
+            self.last_wake_ms = crate::archive::now_ms();
             tracing::info!(speaker = %self.name, "wake word");
             self.wake_up().await?;
         }
         Ok(())
+    }
+
+    /// A transcript contained 小土豆 but the keyword spotter didn't fire around then:
+    /// answer the rest of the sentence (or just start listening).
+    async fn heard_wake(&mut self, text: String, start_ms: i64, end_ms: i64) -> anyhow::Result<()> {
+        let woke_then = self.last_wake_ms >= start_ms - 1000 && self.last_wake_ms <= end_ms + 1000;
+        if self.muted || woke_then || self.reply.is_some() || matches!(self.phase, Phase::Listening { .. }) {
+            return Ok(());
+        }
+        tracing::info!(speaker = %self.name, %text, "wake word from the transcript");
+        self.last_wake_ms = crate::archive::now_ms();
+        match after_wake_phrase(&text) {
+            Some(request) => {
+                self.play(audio::chime_wake()).await?;
+                if self.listener.is_none() {
+                    self.listener = Some(Listener::open(&self.ctx.voice_url, self.heard_tx.clone()));
+                }
+                self.ctx.store.log(&self.name, "heard", &text);
+                self.start_reply(request);
+                Ok(())
+            }
+            None => self.wake_up().await,
+        }
+    }
+
+    /// What Potato is saying now, or said in the last moments: the echo reference.
+    fn echo_text(&self) -> Option<String> {
+        let now = Instant::now();
+        let playing = self.reply.as_ref().filter(|r| r.audio_started).map(|r| r.spoken.clone());
+        let recent = self.last_said.as_ref().filter(|(_, at)| now - *at < ECHO_TAIL).map(|(t, _)| t.clone());
+        match (playing, recent) {
+            (Some(a), Some(b)) => Some(format!("{a} {b}")),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The wake word or the talk button: stop whatever is playing and listen.
@@ -426,6 +474,8 @@ impl Session {
                     // Announcements (timers, pairing codes, "say") aren't conversation.
                     if r.said.is_some() && !r.spoken.trim().is_empty() {
                         self.ctx.store.log(&self.name, "said", r.spoken.trim());
+                        let started = crate::archive::now_ms() - r.started.elapsed().as_millis() as i64;
+                        self.ctx.archive.potato_said(&self.name, started, r.spoken.trim());
                     }
                 }
                 r.done = Some(end);
@@ -492,6 +542,10 @@ impl Session {
             && r.done.is_none()
         {
             self.ctx.brain.interrupted(said, &r.spoken);
+            if r.audio_started && !r.spoken.trim().is_empty() {
+                let started = crate::archive::now_ms() - r.started.elapsed().as_millis() as i64;
+                self.ctx.archive.potato_said(&self.name, started, &format!("{} …", r.spoken.trim()));
+            }
         }
         self.stop_reply().await
     }
@@ -543,7 +597,7 @@ impl Session {
 }
 
 /// Whether `heard` is mostly made of `said`'s words (or, for Chinese, its characters).
-fn echo_of(heard: &str, said: &str) -> bool {
+pub fn echo_of(heard: &str, said: &str) -> bool {
     let is_cjk = |c: &char| ('\u{3400}'..='\u{9fff}').contains(c);
     let heard_cjk: Vec<char> = heard.chars().filter(is_cjk).collect();
     if heard_cjk.len() >= 2 {
@@ -573,11 +627,24 @@ const MISSED_KEEP: usize = 40;
 
 /// The request without a leading "小土豆" (or a mishearing of it); None when the
 /// wake phrase is all there is.
+// 小土豆 and how speech recognition mishears it. Never a bare 土豆: "土豆丝好吃" is
+// a sentence about food.
+const NAMES: [&str; 7] = ["小土豆", "晓土豆", "消土豆", "笑土豆", "肖土豆", "小兔豆", "小土斗"];
+
+/// Whether a transcript calls Potato anywhere in it.
+pub fn has_wake_phrase(text: &str) -> bool {
+    NAMES.iter().any(|n| text.contains(n))
+}
+
+/// What follows the wake phrase in a transcript; None when nothing does.
+fn after_wake_phrase(text: &str) -> Option<String> {
+    let (i, n) = NAMES.iter().filter_map(|n| text.find(n).map(|i| (i, n))).min_by_key(|(i, _)| *i)?;
+    let rest = text[i + n.len()..].trim_start_matches(|c: char| !c.is_alphanumeric()).trim();
+    (!rest.trim_matches(|c: char| !c.is_alphanumeric()).is_empty()).then(|| rest.to_string())
+}
+
 fn without_wake_phrase(text: &str) -> Option<String> {
     const GREETINGS: [&str; 7] = ["hey", "hi", "hello", "hay", "嘿", "嗨", "黑"];
-    // 小土豆 and how speech recognition mishears it.
-    // Never a bare 土豆: "土豆丝好吃" is a sentence about food.
-    const NAMES: [&str; 7] = ["小土豆", "晓土豆", "消土豆", "笑土豆", "肖土豆", "小兔豆", "小土斗"];
     let skip = |t: &str| t.trim_start_matches(|c: char| !c.is_alphanumeric()).to_string();
     let lower = text.to_lowercase();
     let mut rest = skip(&lower);
@@ -679,6 +746,14 @@ mod tests {
         assert_eq!(without_wake_phrase("小土豆 what time is it?").as_deref(), Some("what time is it?"));
         assert_eq!(without_wake_phrase("土豆丝好吃吗？").as_deref(), Some("土豆丝好吃吗？"));
         assert_eq!(without_wake_phrase("Hey, what's up?").as_deref(), Some("Hey, what's up?"));
+    }
+
+    #[test]
+    fn wake_phrase_inside_a_transcript() {
+        assert!(has_wake_phrase("嗯，小土豆，关灯。"));
+        assert!(!has_wake_phrase("我想吃土豆丝。"));
+        assert_eq!(after_wake_phrase("嗯，小土豆，明天几点上学？").as_deref(), Some("明天几点上学？"));
+        assert_eq!(after_wake_phrase("消土豆！"), None);
     }
 
     #[test]

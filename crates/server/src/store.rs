@@ -23,6 +23,13 @@ pub struct Settings {
     pub location: String,
     /// Line-out volume (0-31) a speaker gets when it connects.
     pub default_volume: i32,
+    /// Keep a transcript of everything said near the speakers.
+    pub archive: bool,
+    /// Days to keep the recorded audio; transcripts are kept until deleted.
+    pub audio_retention_days: u32,
+    /// Write the daily summary with the LAN Qwen4 model instead of Claude: the transcript
+    /// never leaves the house, but the summaries are worse (docs/listening.md).
+    pub summaries_at_home: bool,
 }
 
 impl Default for Settings {
@@ -34,6 +41,9 @@ impl Default for Settings {
             effort: "low".into(),
             location: String::new(),
             default_volume: 20,
+            archive: true,
+            audio_retention_days: 90,
+            summaries_at_home: false,
         }
     }
 }
@@ -44,6 +54,7 @@ impl Settings {
         self.speaking_speed = self.speaking_speed.clamp(0.6, 1.2);
         self.wake_threshold = self.wake_threshold.clamp(0.05, 0.6);
         self.default_volume = self.default_volume.clamp(0, 31);
+        self.audio_retention_days = self.audio_retention_days.clamp(1, 3650);
         if !["low", "medium", "high"].contains(&self.effort.as_str()) {
             self.effort = "low".into();
         }
@@ -69,6 +80,28 @@ pub struct LogEntry {
     /// heard | said | quiet | tool
     pub kind: String,
     pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Utterance {
+    pub id: i64,
+    pub speaker: String,
+    /// "room" (someone near the speaker) or "potato" (what Potato said).
+    pub who: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: Option<String>,
+    /// Path under the data dir; None once expired (or for Potato's own lines).
+    #[serde(skip)]
+    pub audio: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Summary {
+    pub day: String,
+    pub text: String,
+    pub model: String,
+    pub created_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -116,7 +149,11 @@ impl Store {
              CREATE TABLE IF NOT EXISTS devices (id INTEGER PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
                  created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS calendar_accounts (id INTEGER PRIMARY KEY, person TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
-                 refresh_token TEXT NOT NULL, created_at INTEGER NOT NULL);",
+                 refresh_token TEXT NOT NULL, created_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS utterances (id INTEGER PRIMARY KEY, speaker TEXT NOT NULL, start_ms INTEGER NOT NULL,
+                 end_ms INTEGER NOT NULL, text TEXT, audio TEXT, who TEXT NOT NULL DEFAULT 'room');
+             CREATE INDEX IF NOT EXISTS utterances_start ON utterances (start_ms);
+             CREATE TABLE IF NOT EXISTS summaries (day TEXT PRIMARY KEY, text TEXT NOT NULL, model TEXT NOT NULL, created_at INTEGER NOT NULL);",
         )?;
         let saved: Option<String> = db.query_row("SELECT value FROM kv WHERE key = 'settings'", [], |r| r.get(0)).optional()?;
         let settings = match saved {
@@ -248,6 +285,108 @@ impl Store {
         Ok(self.db.lock().unwrap().execute("DELETE FROM devices WHERE id = ?1", [id])? > 0)
     }
 
+    // The transcript: everything said near the speakers ("room") and what Potato said ("potato").
+
+    pub fn add_utterance(
+        &self,
+        speaker: &str,
+        who: &str,
+        start_ms: i64,
+        end_ms: i64,
+        text: Option<&str>,
+        audio: Option<&str>,
+    ) -> Result<i64> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO utterances (speaker, who, start_ms, end_ms, text, audio) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![speaker, who, start_ms, end_ms, text, audio],
+        )?;
+        Ok(db.last_insert_rowid())
+    }
+
+    pub fn set_utterance_text(&self, id: i64, text: &str) -> Result<()> {
+        self.db.lock().unwrap().execute("UPDATE utterances SET text = ?1 WHERE id = ?2", params![text, id])?;
+        Ok(())
+    }
+
+    /// Utterances whose audio was kept but not transcribed yet (the recognizer was down).
+    pub fn untranscribed(&self, limit: i64) -> Result<Vec<Utterance>> {
+        self.utterances_where("text IS NULL AND audio IS NOT NULL ORDER BY id LIMIT ?1", params![limit])
+    }
+
+    /// Between two times (Unix ms), oldest first.
+    pub fn transcript(&self, from_ms: i64, to_ms: i64) -> Result<Vec<Utterance>> {
+        self.utterances_where(
+            "start_ms >= ?1 AND start_ms < ?2 AND text IS NOT NULL AND text != '' ORDER BY start_ms",
+            params![from_ms, to_ms],
+        )
+    }
+
+    /// Newest first, utterances whose text contains `q` (case-insensitive).
+    pub fn search_transcript(&self, q: &str, limit: i64) -> Result<Vec<Utterance>> {
+        let pattern = format!("%{}%", q.trim().to_lowercase());
+        self.utterances_where("lower(text) LIKE ?1 ORDER BY start_ms DESC LIMIT ?2", params![pattern, limit])
+    }
+
+    pub fn utterance(&self, id: i64) -> Result<Option<Utterance>> {
+        Ok(self.utterances_where("id = ?1", params![id])?.pop())
+    }
+
+    fn utterances_where(&self, clause: &str, args: impl rusqlite::Params) -> Result<Vec<Utterance>> {
+        let db = self.db.lock().unwrap();
+        let mut q = db.prepare(&format!("SELECT id, speaker, who, start_ms, end_ms, text, audio FROM utterances WHERE {clause}"))?;
+        let rows = q.query_map(args, |r| {
+            Ok(Utterance {
+                id: r.get(0)?,
+                speaker: r.get(1)?,
+                who: r.get(2)?,
+                start_ms: r.get(3)?,
+                end_ms: r.get(4)?,
+                text: r.get(5)?,
+                audio: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Deletes a time range's utterances; returns their audio files for the caller to remove.
+    pub fn delete_transcript(&self, from_ms: i64, to_ms: i64) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut q = db.prepare("SELECT audio FROM utterances WHERE start_ms >= ?1 AND start_ms < ?2 AND audio IS NOT NULL")?;
+        let files = q.query_map(params![from_ms, to_ms], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        db.execute("DELETE FROM utterances WHERE start_ms >= ?1 AND start_ms < ?2", params![from_ms, to_ms])?;
+        Ok(files)
+    }
+
+    /// Forgets audio older than `before_ms` (the transcript stays); returns the files to remove.
+    pub fn expire_audio(&self, before_ms: i64) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut q = db.prepare("SELECT audio FROM utterances WHERE start_ms < ?1 AND audio IS NOT NULL AND text IS NOT NULL")?;
+        let files = q.query_map([before_ms], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        db.execute("UPDATE utterances SET audio = NULL WHERE start_ms < ?1 AND text IS NOT NULL", [before_ms])?;
+        Ok(files)
+    }
+
+    pub fn summary(&self, day: &str) -> Result<Option<Summary>> {
+        Ok(self
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT day, text, model, created_at FROM summaries WHERE day = ?1", [day], |r| {
+                Ok(Summary { day: r.get(0)?, text: r.get(1)?, model: r.get(2)?, created_at: r.get(3)? })
+            })
+            .optional()?)
+    }
+
+    pub fn set_summary(&self, day: &str, text: &str, model: &str) -> Result<()> {
+        self.db.lock().unwrap().execute(
+            "INSERT INTO summaries (day, text, model, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (day) DO UPDATE SET text = excluded.text, model = excluded.model, created_at = excluded.created_at",
+            params![day, text, model, now()],
+        )?;
+        Ok(())
+    }
+
     // Google Calendar accounts.
 
     /// Adds the account, or replaces the token and owner of one already connected.
@@ -318,6 +457,25 @@ mod tests {
         assert_eq!(again.notes().unwrap().len(), 2, "imported once, not twice");
         assert_eq!(again.settings().speaking_speed, 1.2, "clamped and kept");
         assert_eq!(again.settings().location, "Richmond, BC");
+    }
+
+    #[test]
+    fn transcript_range_search_expiry() {
+        let (s, _dir) = store();
+        let a = s.add_utterance("lx01", "room", 1_000, 2_000, None, Some("audio/a.opus")).unwrap();
+        s.add_utterance("lx01", "potato", 2_500, 3_000, Some("周六中午去幸运酒楼。"), None).unwrap();
+        s.add_utterance("lx01", "room", 90_000, 91_000, Some("Remember the dentist"), Some("audio/c.opus")).unwrap();
+        assert_eq!(s.untranscribed(10).unwrap().len(), 1);
+        s.set_utterance_text(a, "要不去列治文吃点心吧").unwrap();
+        assert_eq!(s.transcript(0, 10_000).unwrap().len(), 2, "range is by start time");
+        assert_eq!(s.search_transcript("DENTIST", 10).unwrap()[0].start_ms, 90_000);
+        assert_eq!(s.expire_audio(50_000).unwrap(), vec!["audio/a.opus"], "old audio goes, text stays");
+        assert!(s.utterance(a).unwrap().unwrap().audio.is_none());
+        assert_eq!(s.transcript(0, 10_000).unwrap().len(), 2);
+        assert_eq!(s.delete_transcript(0, 100_000).unwrap(), vec!["audio/c.opus"]);
+        assert!(s.transcript(0, 100_000).unwrap().is_empty());
+        s.set_summary("2026-12-13", "- 周六去饮茶", "qwen4").unwrap();
+        assert_eq!(s.summary("2026-12-13").unwrap().unwrap().model, "qwen4");
     }
 
     #[test]

@@ -9,6 +9,8 @@ anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 futures-util = "0.3"
+ogg = "0.9"
+opus = "0.4"
 jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "form"] }
 rand = "0.9"

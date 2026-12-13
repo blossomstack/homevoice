@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::google::Google;
 use crate::home::{Announce, Home};
 use crate::store::{Device, Settings, Store};
+use crate::summary::{Summarizer, day_bounds};
 
 const PAIR_TTL: Duration = Duration::from_secs(5 * 60);
 const PAIR_ATTEMPTS: u32 = 5;
@@ -28,6 +29,7 @@ pub struct Api {
     pub store: Arc<Store>,
     pub home: Arc<Home>,
     pub google: Option<Arc<Google>>,
+    pub summaries: Arc<Summarizer>,
     pub data: PathBuf,
     pairings: Mutex<HashMap<String, Pairing>>,
 }
@@ -40,8 +42,8 @@ struct Pairing {
 }
 
 impl Api {
-    pub fn new(store: Arc<Store>, home: Arc<Home>, google: Option<Arc<Google>>, data: PathBuf) -> Arc<Self> {
-        Arc::new(Api { store, home, google, data, pairings: Mutex::default() })
+    pub fn new(store: Arc<Store>, home: Arc<Home>, google: Option<Arc<Google>>, summaries: Arc<Summarizer>, data: PathBuf) -> Arc<Self> {
+        Arc::new(Api { store, home, google, summaries, data, pairings: Mutex::default() })
     }
 }
 
@@ -60,6 +62,10 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/api/conversations", get(conversations).delete(clear_conversations))
         .route("/api/missed", get(missed))
         .route("/api/missed/{file}", get(missed_file).delete(delete_missed))
+        .route("/api/transcript", get(transcript).delete(delete_transcript))
+        .route("/api/transcript/search", get(search_transcript))
+        .route("/api/transcript/{id}/audio", get(utterance_audio))
+        .route("/api/summary", get(get_summary).post(make_summary))
         .route("/api/devices", get(devices))
         .route("/api/devices/{id}", delete(delete_device))
         .route("/api/calendar", get(calendar))
@@ -300,7 +306,7 @@ fn missed_dir(api: &Api) -> PathBuf {
 }
 
 /// A recording's file name, refusing anything that could leave the directory.
-fn missed_path(api: &Api, file: &str) -> Result<PathBuf, Response> {
+fn missed_path(data: &std::path::Path, file: &str) -> Result<PathBuf, Response> {
     let safe = !file.is_empty()
         && file.ends_with(".wav")
         && file.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
@@ -308,7 +314,7 @@ fn missed_path(api: &Api, file: &str) -> Result<PathBuf, Response> {
     if !safe {
         return Err(err(StatusCode::BAD_REQUEST, "bad_name", "not a recording"));
     }
-    Ok(missed_dir(api).join(file))
+    Ok(data.join("missed").join(file))
 }
 
 async fn missed(State(api): State<Arc<Api>>, headers: HeaderMap) -> ApiResult {
@@ -327,19 +333,89 @@ async fn missed(State(api): State<Arc<Api>>, headers: HeaderMap) -> ApiResult {
 
 async fn missed_file(State(api): State<Arc<Api>>, headers: HeaderMap, Path(file): Path<String>) -> ApiResult {
     device(&api, &headers)?;
-    let path = missed_path(&api, &file)?;
+    let path = missed_path(&api.data, &file)?;
     let bytes = std::fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "not_found", "no such recording"))?;
     Ok(([(header::CONTENT_TYPE, "audio/wav")], bytes).into_response())
 }
 
 async fn delete_missed(State(api): State<Arc<Api>>, headers: HeaderMap, Path(file): Path<String>) -> ApiResult {
     device(&api, &headers)?;
-    let path = missed_path(&api, &file)?;
+    let path = missed_path(&api.data, &file)?;
     let _ = std::fs::remove_file(&path);
     if let Some(stem) = file.strip_suffix("-clean.wav") {
         let _ = std::fs::remove_file(missed_dir(&api).join(format!("{stem}-raw.wav")));
     }
     ok(json!({}))
+}
+
+// The transcript and its summaries.
+
+#[derive(Deserialize)]
+struct Day {
+    /// YYYY-MM-DD, local; default today.
+    day: Option<String>,
+}
+
+fn day_or_today(d: Option<String>) -> String {
+    d.filter(|s| !s.is_empty()).unwrap_or_else(|| jiff::Zoned::now().date().to_string())
+}
+
+async fn transcript(State(api): State<Arc<Api>>, headers: HeaderMap, Query(q): Query<Day>) -> ApiResult {
+    device(&api, &headers)?;
+    let day = day_or_today(q.day);
+    let (from, to) = day_bounds(&day).map_err(|e| err(StatusCode::BAD_REQUEST, "bad_day", format!("{e:#}")))?;
+    ok(json!({"day": day, "utterances": api.store.transcript(from, to).map_err(internal)?}))
+}
+
+#[derive(Deserialize)]
+struct Search {
+    q: String,
+}
+
+async fn search_transcript(State(api): State<Arc<Api>>, headers: HeaderMap, Query(q): Query<Search>) -> ApiResult {
+    device(&api, &headers)?;
+    if q.q.trim().is_empty() {
+        return ok(json!([]));
+    }
+    ok(api.store.search_transcript(&q.q, 100).map_err(internal)?)
+}
+
+/// An utterance's audio as WAV (stored as Ogg Opus; WAV plays everywhere).
+async fn utterance_audio(State(api): State<Arc<Api>>, headers: HeaderMap, Path(id): Path<i64>) -> ApiResult {
+    device(&api, &headers)?;
+    let u = api.store.utterance(id).map_err(internal)?.ok_or_else(|| err(StatusCode::NOT_FOUND, "not_found", "no such utterance"))?;
+    let rel = u.audio.ok_or_else(|| err(StatusCode::GONE, "expired", "this audio was deleted after the retention period"))?;
+    let bytes = std::fs::read(api.data.join(&rel)).map_err(|_| err(StatusCode::GONE, "expired", "the audio file is gone"))?;
+    let pcm = crate::archive::decode_ogg_opus(&bytes).map_err(internal)?;
+    let raw: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+    Ok(([(header::CONTENT_TYPE, "audio/wav")], crate::audio::wav(&raw, crate::audio::MIC_RATE as u32, 1)).into_response())
+}
+
+async fn delete_transcript(State(api): State<Arc<Api>>, headers: HeaderMap, Query(q): Query<Day>) -> ApiResult {
+    device(&api, &headers)?;
+    let day = q.day.filter(|s| !s.is_empty()).ok_or_else(|| err(StatusCode::BAD_REQUEST, "no_day", "say which day to delete"))?;
+    let (from, to) = day_bounds(&day).map_err(|e| err(StatusCode::BAD_REQUEST, "bad_day", format!("{e:#}")))?;
+    let files = api.store.delete_transcript(from, to).map_err(internal)?;
+    for f in &files {
+        let _ = std::fs::remove_file(api.data.join(f));
+    }
+    tracing::info!(%day, files = files.len(), "transcript day deleted");
+    ok(json!({"deleted_audio": files.len()}))
+}
+
+async fn get_summary(State(api): State<Arc<Api>>, headers: HeaderMap, Query(q): Query<Day>) -> ApiResult {
+    device(&api, &headers)?;
+    let day = day_or_today(q.day);
+    ok(json!({"day": day, "summary": api.store.summary(&day).map_err(internal)?, "running": api.summaries.running(&day)}))
+}
+
+/// Writes (or rewrites) a day's summary in the background; poll GET for it.
+async fn make_summary(State(api): State<Arc<Api>>, headers: HeaderMap, Query(q): Query<Day>) -> ApiResult {
+    device(&api, &headers)?;
+    let day = day_or_today(q.day);
+    day_bounds(&day).map_err(|e| err(StatusCode::BAD_REQUEST, "bad_day", format!("{e:#}")))?;
+    api.summaries.request(day.clone());
+    Ok((StatusCode::ACCEPTED, Json(json!({"day": day, "running": true}))).into_response())
 }
 
 // Paired phones.
@@ -458,22 +534,10 @@ mod tests {
 
     #[test]
     fn recordings_cannot_escape_their_folder() {
-        let api = Api::new(
-            Arc::new(
-                crate::store::Store::open(
-                    &std::env::temp_dir().join(format!("hv-api-{}.db", rand::random::<u64>())),
-                    Settings::default(),
-                    std::path::Path::new("/nonexistent"),
-                )
-                .unwrap(),
-            ),
-            Arc::new(Home::new()),
-            None,
-            "/data".into(),
-        );
-        assert!(missed_path(&api, "lx01-1797102130-clean.wav").is_ok());
+        let data = std::path::Path::new("/data");
+        assert!(missed_path(data, "lx01-1797102130-clean.wav").is_ok());
         for bad in ["../h.db", "..wav", "a/b.wav", "x.db", ""] {
-            assert!(missed_path(&api, bad).is_err(), "{bad}");
+            assert!(missed_path(data, bad).is_err(), "{bad}");
         }
     }
 

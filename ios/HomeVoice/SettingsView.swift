@@ -38,6 +38,17 @@ struct SettingsView: View {
                     } footer: {
                         Text("More sensitive hears \"小土豆\" from further away but wakes by mistake more often.")
                     }
+                    Section {
+                        Toggle("Keep a transcript", isOn: binding.archive)
+                        Stepper("Keep audio \(binding.wrappedValue.audioRetentionDays) days", value: binding.audioRetentionDays, in: 7...365, step: 7)
+                            .disabled(!binding.wrappedValue.archive)
+                        Toggle("Keep summaries at home", isOn: binding.summariesAtHome)
+                            .disabled(!binding.wrappedValue.archive)
+                    } header: {
+                        Text("Transcript")
+                    } footer: {
+                        Text("Everything said near the speakers is transcribed on the home server and summarized each night. Audio is deleted after the time above; the text stays until you delete it. Summaries are written by Claude; \"at home\" uses the Qwen4 model on your network instead (private, but it misses more). Hold the speaker's play button to mute it.")
+                    }
                     Section("Brain") {
                         Picker("Model", selection: binding.model) {
                             ForEach(Self.models, id: \.0) { Text($0.1).tag($0.0) }

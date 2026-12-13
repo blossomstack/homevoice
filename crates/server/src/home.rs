@@ -26,6 +26,14 @@ pub enum Announce {
         speaker: Option<String>,
         muted: bool,
     },
+    /// The transcript of an utterance contains 小土豆: a second chance at a wake the
+    /// keyword spotter missed (the session decides whether it already woke).
+    HeardWake {
+        speaker: String,
+        text: String,
+        start_ms: i64,
+        end_ms: i64,
+    },
     /// Write each speaker's recent audio to the data dir, for tuning.
     Dump,
 }
@@ -36,6 +44,7 @@ impl Announce {
             Announce::Volume { speaker, .. } | Announce::Say { speaker, .. } | Announce::Mute { speaker, .. } => {
                 speaker.as_deref().is_none_or(|s| s == name)
             }
+            Announce::HeardWake { speaker, .. } => speaker == name,
             _ => true,
         }
     }

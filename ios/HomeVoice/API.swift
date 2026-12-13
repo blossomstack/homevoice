@@ -31,6 +31,9 @@ struct Settings: Codable, Equatable {
     var effort: String
     var location: String
     var defaultVolume: Int
+    var archive: Bool
+    var audioRetentionDays: Int
+    var summariesAtHome: Bool
 }
 
 struct CalendarAccount: Codable, Identifiable, Hashable {
@@ -65,6 +68,35 @@ struct LogEntry: Codable, Identifiable, Hashable {
     let speaker: String
     let kind: String
     let text: String
+}
+
+struct Utterance: Codable, Identifiable, Hashable {
+    let id: Int64
+    let speaker: String
+    /// "room" or "potato"
+    let who: String
+    let startMs: Int64
+    let endMs: Int64
+    let text: String?
+    var start: Date { Date(timeIntervalSince1970: TimeInterval(startMs) / 1000) }
+}
+
+struct Transcript: Codable {
+    let day: String
+    let utterances: [Utterance]
+}
+
+struct DaySummary: Codable, Hashable {
+    let day: String
+    let text: String
+    let model: String
+    let createdAt: Int64
+}
+
+struct SummaryState: Codable {
+    let day: String
+    let summary: DaySummary?
+    let running: Bool
 }
 
 struct Missed: Codable, Identifiable, Hashable {
@@ -193,6 +225,30 @@ struct API {
     }
 
     func clearConversations() async throws { try await send("DELETE", "api/conversations") }
+
+    // Transcript and summaries (day = YYYY-MM-DD, local to the server)
+
+    func transcript(day: String) async throws -> Transcript {
+        try await call("GET", "api/transcript", query: [URLQueryItem(name: "day", value: day)])
+    }
+
+    func searchTranscript(_ q: String) async throws -> [Utterance] {
+        try await call("GET", "api/transcript/search", query: [URLQueryItem(name: "q", value: q)])
+    }
+
+    func utteranceAudio(_ id: Int64) async throws -> Data { try await request("GET", "api/transcript/\(id)/audio") }
+
+    func deleteDay(_ day: String) async throws {
+        _ = try await request("DELETE", "api/transcript", query: [URLQueryItem(name: "day", value: day)])
+    }
+
+    func summary(day: String) async throws -> SummaryState {
+        try await call("GET", "api/summary", query: [URLQueryItem(name: "day", value: day)])
+    }
+
+    func makeSummary(day: String) async throws {
+        _ = try await request("POST", "api/summary", query: [URLQueryItem(name: "day", value: day)])
+    }
 
     // Missed wakes
 

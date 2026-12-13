@@ -28,6 +28,8 @@ While you listen you hear everything said near the speaker, including family mem
 
 Before a web search or anything slow, say a few words first, such as \"Let me check.\" When the person says goodbye or is clearly done, say a short goodbye and call end_conversation.
 
+A transcript of what is said near the speakers is kept for the family: when someone asks about an earlier conversation (\"what did we decide about…\", \"what did I say yesterday…\"), use search_transcript or day_summary.
+
 Use remember to keep lasting facts the family tells you or asks you to remember (names, where they live, preferences), and forget to drop them. What you remember so far:
 ";
 
@@ -211,6 +213,35 @@ impl Brain {
                 let zone = tz.iana_name().unwrap_or("UTC").to_string();
                 google.add_event(input["person"].as_str().unwrap_or(""), title, start, &end, &zone).await.map_err(e)
             }
+            "search_transcript" => {
+                let found = self.store.search_transcript(str_arg("query")?, 30).map_err(e)?;
+                if found.is_empty() {
+                    return Ok("Nothing in the transcript matches.".into());
+                }
+                let tz = jiff::tz::TimeZone::system();
+                Ok(found
+                    .iter()
+                    .map(|u| {
+                        let at = jiff::Timestamp::from_millisecond(u.start_ms)
+                            .map(|t| t.to_zoned(tz.clone()).strftime("%a %-d %b %H:%M").to_string())
+                            .unwrap_or_default();
+                        let who = if u.who == "potato" { "you said" } else { "heard" };
+                        format!("[{at}] {who}: {}", u.text.as_deref().unwrap_or(""))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+            "day_summary" => {
+                let day = input["day"].as_str().map(String::from).unwrap_or_else(|| jiff::Zoned::now().date().to_string());
+                match self.store.summary(&day).map_err(e)? {
+                    Some(s) => Ok(s.text),
+                    // No summary yet (today's is written at night): give the transcript itself.
+                    None => {
+                        let t = crate::summary::day_transcript(&self.store, &day).map_err(e)?;
+                        Ok(if t.is_empty() { format!("Nothing was recorded on {day}.") } else { t })
+                    }
+                }
+            }
             "end_conversation" => Ok("Ending after your reply.".into()),
             _ => Err(format!("unknown tool {name}")),
         }
@@ -287,6 +318,18 @@ fn tools(web_search: Value) -> Value {
             "How fast you talk: 1.0 is normal, 0.8 slower, 1.1 faster (0.6-1.2).",
             json!({"speed": {"type": "number"}}),
             &["speed"]
+        ),
+        tool(
+            "search_transcript",
+            "Search what was said near the speakers (a transcript kept for the family), newest first. For \"what did we decide about…\", \"when did I say…\".",
+            json!({"query": {"type": "string", "description": "Words to look for, in the language they were said."}}),
+            &["query"]
+        ),
+        tool(
+            "day_summary",
+            "The summary of a day's talk at home (or that day's transcript if no summary is written yet).",
+            json!({"day": {"type": "string", "description": "YYYY-MM-DD; default today."}}),
+            &[]
         ),
         tool("end_conversation", "Stop listening after your reply, when the person is done.", json!({}), &[]),
     ])

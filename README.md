@@ -35,7 +35,9 @@ docker run -p 8795:8795 -v homevoice-data:/data \
 | `HOMEVOICE_PUBLIC_URL` | `http://localhost:8795` | Where phones reach the server; Google sends people back to `<this>/oauth/google/callback` |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | unset | Google Calendar (see API.md); without them Calendar is off |
 | `HOMEVOICE_DATA` | `/data` | `homevoice.db` (settings, memory, conversation log, paired phones, calendar accounts) and `missed/` (audio of wakes that heard no request, at most 40) |
-| `TZ` | `UTC` | Potato's clock and the calendar's time zone |
+| `ASR_URL` | unset | The transcript's speech recognizer (the `asr/` image: Qwen3-ASR in llama-server on a Vulkan GPU). Without it audio is kept and transcribed once it's there |
+| `QWEN4_BASE_URL`, `QWEN4_API_KEY` | unset | An OpenAI-style LAN model for summaries when "Keep summaries at home" is on |
+| `TZ` | `UTC` | Potato's clock, the calendar's time zone, and what "a day" means for the transcript |
 
 Settings (speed, wake sensitivity, model, effort, location, starting volume) live in the database and are changed from the app. On the very first start they are seeded from `SPEAKING_SPEED` (0.9), `WAKE_THRESHOLD` (0.35), `CLAUDE_MODEL` (`claude-opus-5-5`; `claude-haiku-5-5` answers faster with the basic web search and no refusal fallback), `CLAUDE_EFFORT` (`low`) and `HOMEVOICE_LOCATION`; after that these variables are ignored.
 
@@ -51,6 +53,10 @@ homevoice-speaker --server ws://<server>:8795/speaker --token-file /data/homevoi
 ## Licences
 
 Code: MIT. The wake word model is sherpa-onnx's zh-en keyword spotter (Apache-2.0).
+
+## The transcript
+
+Everything said near a speaker is cut into utterances (Silero VAD v5), kept as Opus audio under `audio/<day>/`, transcribed by the recognizer on the homelab GPU a second or two later, and summarized every night at 23:50 (Claude Haiku by default; the LAN Qwen4 with "Keep summaries at home"). Potato's own replies are added to it; its echo isn't. A 小土豆 the keyword spotter missed but the transcript caught still wakes Potato. Potato can search the transcript ("what did we decide about Saturday?"). Audio expires after the retention setting (90 days by default); text stays until deleted. Research and numbers: [docs/listening.md](docs/listening.md).
 
 ## Mute
 
