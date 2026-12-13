@@ -21,7 +21,7 @@ pub struct Settings {
     pub effort: String,
     /// Where the home is, for weather and "near me".
     pub location: String,
-    /// Line-out volume (0-31) a speaker gets when it connects.
+    /// Volume (0-31) a speaker gets when it connects.
     pub default_volume: i32,
     /// Keep a transcript of everything said near the speakers.
     pub archive: bool,
