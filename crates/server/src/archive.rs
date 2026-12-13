@@ -248,8 +248,10 @@ pub fn decode_ogg_opus(bytes: &[u8]) -> Result<Vec<i16>> {
 /// trade in docs/listening.md, 90% of speech caught, 3.9% of non-speech flagged).
 pub struct Segmenter {
     vad: sherpa_onnx::VoiceActivityDetector,
-    /// Wall clock of sample 0, so segment offsets become times.
-    origin_ms: i64,
+    /// Samples fed so far. Times come from the wall clock at the latest sample, not from
+    /// counting samples since the start: audio the speaker never sent (muted, dropped on
+    /// Wi-Fi) would make every time fall behind, and a "小土豆" said just now look old.
+    fed: i64,
 }
 
 impl Segmenter {
@@ -263,16 +265,18 @@ impl Segmenter {
         c.sample_rate = MIC_RATE as i32;
         c.num_threads = 1;
         let vad = sherpa_onnx::VoiceActivityDetector::create(&c, 60.0).ok_or_else(|| anyhow!("loading the VAD model"))?;
-        Ok(Segmenter { vad, origin_ms: now_ms() })
+        Ok(Segmenter { vad, fed: 0 })
     }
 
     /// Feeds cleaned 16 kHz audio; returns finished utterances as (start time ms, samples).
     pub fn feed(&mut self, pcm: &[i16]) -> Vec<(i64, Vec<i16>)> {
         let samples: Vec<f32> = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
         self.vad.accept_waveform(&samples);
+        self.fed += pcm.len() as i64;
+        let now = now_ms();
         let mut out = Vec::new();
         while let Some(seg) = self.vad.front() {
-            let start_ms = self.origin_ms + seg.start() * 1000 / MIC_RATE as i64;
+            let start_ms = now - (self.fed - seg.start()) * 1000 / MIC_RATE as i64;
             out.push((start_ms, seg.samples().iter().map(|&s| (s * 32767.0) as i16).collect()));
             self.vad.pop();
         }
