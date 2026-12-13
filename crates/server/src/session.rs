@@ -27,6 +27,8 @@ const SPEECH_HOLD: Duration = Duration::from_millis(1500); // partials this rece
 // The wake word fires a moment after "小土豆" ends, so a request said in the same breath
 // has already started: the listener gets this much audio from before the wake.
 const PREROLL: usize = audio::MIC_RATE * 3 / 2;
+// Our own wake model's trigger while it runs in shadow.
+const SHADOW_THRESHOLD: f32 = 0.5;
 // Talking over Potato: the time before an utterance the beamformer learns Potato's
 // voice from.
 const BEAM_LEAD: Duration = Duration::from_millis(2500);
@@ -48,6 +50,7 @@ pub struct Ctx {
     pub store: Arc<Store>,
     pub archive: Arc<crate::archive::Archive>,
     pub tests: Arc<crate::voicetest::VoiceTests>,
+    pub wake_model: Option<crate::wake_model::WakeModel>,
     pub models: PathBuf,
 }
 
@@ -124,12 +127,15 @@ struct Session {
     layout: audio::LayoutFinder,
     /// When the last sound sent to the speaker finishes playing.
     sound_until: Instant,
+    /// Our own wake-word model, logging what it would do (wake_model.rs).
+    shadow: Option<crate::wake_model::Shadow>,
 }
 
 impl Session {
     fn new(ws: WebSocket, ctx: Arc<Ctx>) -> anyhow::Result<Self> {
         let (heard_tx, heard) = mpsc::unbounded_channel();
         let (events_tx, events) = mpsc::unbounded_channel();
+        let shadow = ctx.wake_model.clone().map(crate::wake_model::Shadow::new);
         Ok(Session {
             ws,
             front: Frontend::new(),
@@ -159,6 +165,7 @@ impl Session {
             channels: 2,
             layout: audio::LayoutFinder::new(2),
             sound_until: Instant::now(),
+            shadow,
         })
     }
 
@@ -219,6 +226,9 @@ impl Session {
         self.recent.push(chunk, self.channels, &clean);
         if self.ctx.tests.feed(&self.name, chunk, self.channels, &self.layout.layout) {
             return Ok(()); // someone reading the voice test's script: not for Potato, not for the transcript
+        }
+        if let Some(p) = self.shadow.as_mut().and_then(|s| s.feed(&clean, SHADOW_THRESHOLD)) {
+            tracing::info!(speaker = %self.name, p, "own wake model would wake");
         }
         let threshold = self.ctx.store.wake_threshold();
         self.wake.set_threshold(threshold);

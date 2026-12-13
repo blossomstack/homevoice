@@ -614,3 +614,31 @@ mod two_pass {
         }
     }
 }
+
+#[cfg(test)]
+mod export {
+    use super::*;
+
+    /// Writes every labeled clip as a 16 kHz WAV for training: export/<set>/<n>.wav and
+    /// export/labels.jsonl ({"file", "set", "positive", "name"}).
+    #[test]
+    #[ignore]
+    fn export_clips() {
+        if std::env::var_os("POTATO_DATA").is_none() {
+            return eprintln!("POTATO_DATA not set: skipped");
+        }
+        let out = data().join("export");
+        let mut labels = String::new();
+        for (i, c) in clips().iter().enumerate() {
+            let dir = out.join(c.set.replace('+', "_pos_").replace('-', "_neg"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(format!("{i}.wav"));
+            let bytes: Vec<u8> = c.pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+            std::fs::write(&file, crate::audio::wav(&bytes, MIC_RATE as u32, 1)).unwrap();
+            let rel = file.strip_prefix(&out).unwrap().to_string_lossy().to_string();
+            labels.push_str(&serde_json::json!({"file": rel, "set": c.set, "positive": c.positive, "name": c.name}).to_string());
+            labels.push('\n');
+        }
+        std::fs::write(out.join("labels.jsonl"), labels).unwrap();
+    }
+}

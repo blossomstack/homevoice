@@ -16,6 +16,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # sherpa-onnx-sys downloads its prebuilt library to target/sherpa-onnx-prebuilt, and
+      # skips the download when that folder exists. The cache restores the folder without
+      # the library, so a rebuild links against nothing: drop it and rerun the script.
+      - run: rm -rf target/sherpa-onnx-prebuilt target/*/build/sherpa-onnx-sys-*
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
