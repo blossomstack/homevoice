@@ -16,7 +16,7 @@ Every other call sends `Authorization: Bearer <token>`; without a valid one: `40
 | Call | Does |
 |---|---|
 | `GET /api/status` | `{"device", "speakers": [{"name", "connected_at", "state": "idle"\|"listening"\|"replying", "volume": 0-31, "muted": bool}], "timers": [{"label", "seconds_left"}], "settings", "calendar"}` |
-| `PUT /api/settings` | Replaces the settings (send them all), returns what was saved after clamping: `{"speaking_speed": 0.6-1.2, "wake_threshold": 0.1-0.95, "model", "effort": "low"\|"medium"\|"high", "location", "default_volume": 0-31}` |
+| `PUT /api/settings` | Replaces the settings (send them all), returns what was saved after clamping: `{"speaking_speed": 0.6-1.2, "wake_threshold": 0.05-0.6, "model", "effort": "low"\|"medium"\|"high", "location", "default_volume": 0-31, "archive": bool, "audio_retention_days": 1-3650, "summaries_at_home": bool}` |
 | `POST /api/speakers/{name}/volume {"value": 0-31}` | `{name}` = a speaker, or `all` |
 | `POST /api/speakers/{name}/say {"text"}` | The speaker says it (≤ 500 characters) |
 | `POST /api/speakers/{name}/mute {"muted": bool}` | Asks the speaker to turn its microphones off/on. The status (`speakers[].muted`) changes when the speaker confirms. |
@@ -27,6 +27,12 @@ Every other call sends `Authorization: Bearer <token>`; without a valid one: `40
 | `DELETE /api/conversations` | Clears the log → `{"deleted"}` |
 | `GET /api/missed` | Wakes that heard no request: `[{"file", "raw", "speaker", "at"}]`, newest first |
 | `GET /api/missed/{file}` | The WAV (16 kHz). `DELETE` removes it and its raw twin. |
+| `GET /api/transcript?day=YYYY-MM-DD` | `{"day", "utterances": [{"id", "speaker", "who": "room"\|"potato", "start_ms", "end_ms", "text"}]}`, oldest first; default today (server's local day) |
+| `GET /api/transcript/search?q=` | Newest first, up to 100 utterances containing `q`, any day |
+| `GET /api/transcript/{id}/audio` | The utterance as WAV; `410 expired` once past the audio retention |
+| `DELETE /api/transcript?day=` | Deletes a day's text and audio |
+| `GET /api/summary?day=` | `{"day", "summary": {"day", "text", "model", "created_at"} \| null, "running": bool}` |
+| `POST /api/summary?day=` | `202`: (re)writes the day's summary in the background; poll GET until `running` is false |
 | `GET /api/devices`, `DELETE /api/devices/{id}` | Paired phones |
 | `GET /api/calendar` | `{"configured": bool, "accounts": [{"id", "person", "email", "created_at"}]}` |
 | `POST /api/calendar/connect {"person": "Mom"}` | `{"url"}`: open it in a web sign-in sheet with callback scheme `homevoice`. Google returns to `/oauth/google/callback`, which ends at `homevoice://calendar?status=connected&email=…` or `?status=failed&message=…`. `503 not_configured` without a Google client on the server. |

@@ -25,7 +25,7 @@ struct RootView: View {
     var body: some View {
         TabView(selection: $tab) {
             HomeView().tabItem { Label("Home", systemImage: "hifispeaker.2") }.tag(0)
-            ConversationsView().tabItem { Label("Conversations", systemImage: "text.bubble") }.tag(1)
+            TodayView().tabItem { Label("Today", systemImage: "text.bubble") }.tag(1)
             MemoryView().tabItem { Label("Memory", systemImage: "brain.head.profile") }.tag(2)
             CalendarView().tabItem { Label("Calendar", systemImage: "calendar") }.tag(3)
             SettingsView().tabItem { Label("Settings", systemImage: "gearshape") }.tag(4)

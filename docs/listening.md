@@ -6,13 +6,13 @@ Living document for the next stage of homevoice: rename to **Potato** with the w
 
 | Step | What | Status |
 |---|---|---|
-| 1 | Rename the app and assistant to Potato (土豆); wake word 小土豆 | todo |
-| 2 | Wake word on homelab with a dedicated keyword model; a request said in the same breath ("小土豆，明天天气怎么样") is taken from the utterance's transcript | todo |
-| 3 | 24-hour transcription on homelab: voice detection cuts the stream into utterances, each is transcribed within seconds and stored in `homevoice.db` | todo |
-| 4 | Audio kept as Opus (speech only), retention to be decided by the user | todo |
-| 5 | Summaries (hourly, daily) by the LAN Qwen4 model, so household talk never leaves the house; Claude Haiku as fallback | todo |
-| 6 | App: a "Today" view (summary + searchable transcript) | todo |
-| 7 | Mute: the play/mic button toggles recording and listening off; the speaker says so, and the app shows it (and can toggle it) | todo |
+| 1 | Rename the app and assistant to Potato (土豆); wake word 小土豆 | done (homevoice#9) |
+| 2 | Wake word on homelab with a dedicated keyword model; a request said in the same breath ("小土豆，明天天气怎么样") is taken from the utterance's transcript | done (#9, second chance from the transcript in the archive PR) |
+| 3 | 24-hour transcription on homelab: voice detection cuts the stream into utterances, each is transcribed within seconds and stored in `homevoice.db` | done: Silero v5 → Qwen3-ASR 1.7B on the GPU, ~2-3 s after each utterance |
+| 4 | Audio kept as Opus (speech only), retention to be decided by the user | done: 90 days by default, a setting |
+| 5 | Daily summaries | done, but Claude Haiku by default: Qwen4 didn't follow instructions reliably (below); "Keep summaries at home" switches to it |
+| 6 | App: a "Today" view (summary + searchable transcript) | done |
+| 7 | Mute: the play/mic button toggles recording and listening off; the speaker says so, and the app shows it (and can toggle it) | done (#9), verified on the speaker |
 | 8 | Better models: homelab GPU, a better voice detector, better microphone capture on the speaker | researched (below); capture tuning needs real recordings |
 
 Live conversations keep using the Mac mini voice server (streaming captions, barge-in). Transcription for the archive moves to homelab.
@@ -110,3 +110,13 @@ Capture improvements, most promising first; all need real recordings to judge:
 - Voice detection: Silero v5 at 0.3.
 - Archive transcription: Qwen3-ASR on the homelab GPU through llama-server (0.6B now; 1.7B if real recordings show it is better). CPU left free.
 - Capture: send the raw channels, beamform on the server, transcribe the echo-cancelled signal; tune with a calibration recording.
+
+## Research, 2026-12-13: who writes the summary
+
+Same 8-line Chinese transcript (dinner plan at 幸运酒楼 on Saturday with a booking to make, a piano lesson moved, two weather questions, recognizer slips like 定位 for 订位):
+
+- **Qwen4-35B-A3B (LAN), English prompt:** answered in English twice, called the talk "garbled", dropped the dinner plan, used markdown despite being told not to; 5-39 s.
+- **Qwen4, Chinese system prompt:** Chinese and plain bullets, but every run (3/3) dropped the Saturday dim sum plan; with a stricter "always include plans" prompt two of three runs came back empty (its reasoning ate the 1,500-token budget) and the third ignored the format. `qwen4-instant` (no reasoning) answered in 2-5 s, still without the main plan, once claiming the transcript was cut off. `qwen4-reasoner` returned nothing within 1,500 tokens.
+- **Claude Haiku 5.5, same Chinese prompt:** every plan with place, day and time, who books the table, the piano lesson (correcting the recognizer's 妈呦 to Mya), the unanswered weather questions; plain bullets, 1.5 s, ~520 tokens in / ~200 out (≈ $0.0002).
+
+So summaries default to Claude; the transcript already goes to Claude whenever someone talks to Potato. The server picks the prompt language from the day's text and strips markdown either way.

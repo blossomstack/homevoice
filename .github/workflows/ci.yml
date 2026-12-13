@@ -28,6 +28,7 @@ jobs:
           cp $K/decoder-epoch-13-avg-2-chunk-16-left-64.onnx models/kws/decoder.onnx
           cp $K/joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx models/kws/joiner.int8.onnx
           cp $K/tokens.txt models/kws/tokens.txt
+          curl -sSfL -o models/silero_vad_v5.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad_v5.onnx
           cargo test -p homevoice-server --locked -- --ignored --nocapture
 
   speaker:

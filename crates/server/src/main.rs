@@ -2,6 +2,7 @@
 //! See PROTOCOL.md (speaker ↔ server) and README.md.
 
 mod api;
+mod archive;
 mod audio;
 mod brain;
 mod claude;
@@ -9,6 +10,7 @@ mod google;
 mod home;
 mod session;
 mod store;
+mod summary;
 mod voice;
 mod wake;
 
@@ -51,6 +53,9 @@ async fn main() -> Result<()> {
         effort: env_or("CLAUDE_EFFORT", &d.effort),
         location: env_or("HOMEVOICE_LOCATION", ""),
         default_volume: d.default_volume,
+        archive: d.archive,
+        audio_retention_days: d.audio_retention_days,
+        summaries_at_home: d.summaries_at_home,
     };
     let store = Arc::new(store::Store::open(&data.join("homevoice.db"), seed, &data.join("memory.md"))?);
     let public_url = env_or("HOMEVOICE_PUBLIC_URL", "http://localhost:8795");
@@ -58,16 +63,26 @@ async fn main() -> Result<()> {
     tracing::info!(calendar = google.is_some(), "Google Calendar");
     let home = Arc::new(home::Home::new());
     let brain = Arc::new(brain::Brain::new(claude::Claude::new(env("ANTHROPIC_API_KEY")?), home.clone(), store.clone(), google.clone()));
+    let models = std::path::PathBuf::from(env_or("HOMEVOICE_MODELS", "/models"));
+    // The speech recognizer for the transcript (stacks/homevoice "asr"); without it,
+    // audio is kept and transcribed once it's there.
+    let asr = std::env::var("ASR_URL").ok().filter(|s| !s.is_empty());
+    tracing::info!(recognizer = asr.as_deref().unwrap_or("none"), "transcript");
+    let archive = archive::Archive::start(store.clone(), home.clone(), data.clone(), asr);
+    let summaries = summary::Summarizer::start(store.clone(), claude::Claude::new(env("ANTHROPIC_API_KEY")?));
+    archive::Segmenter::new(&models).context("voice detection model")?; // fail at start, not on connect
     let ctx = Arc::new(session::Ctx {
         data: data.clone(),
         voice_url: env("VOICE_URL")?,
-        spotter: wake::Spotter::load(std::path::Path::new(&env_or("HOMEVOICE_MODELS", "/models"))).context("wake word model")?,
+        spotter: wake::Spotter::load(&models).context("wake word model")?,
         brain,
         home: home.clone(),
         store: store.clone(),
+        archive,
+        models,
     });
     let app = Arc::new(App { token: env("HOMEVOICE_TOKEN")?, ctx });
-    let api = api::Api::new(store, home, google, data);
+    let api = api::Api::new(store, home, google, summaries, data);
 
     let router = Router::new()
         .route("/health", get(|| async { "ok\n" }))

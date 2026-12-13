@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// What Potato heard and said, newest first (the server keeps 30 days).
-struct ConversationsView: View {
+struct ConversationsList: View {
     @Environment(Session.self) private var session
     @State private var entries: [LogEntry] = []
     @State private var done = false
@@ -9,7 +9,6 @@ struct ConversationsView: View {
     @State private var confirmClear = false
 
     var body: some View {
-        NavigationStack {
             List {
                 if entries.isEmpty, error == nil {
                     ContentUnavailableView("Nothing yet", systemImage: "text.bubble", description: Text("Say \"小土豆\" to the speaker."))
@@ -21,7 +20,6 @@ struct ConversationsView: View {
                 ErrorBanner(message: error)
             }
             .listStyle(.plain)
-            .navigationTitle("Conversations")
             .toolbar {
                 Button("Clear", role: .destructive) { confirmClear = true }.disabled(entries.isEmpty)
             }
@@ -30,7 +28,6 @@ struct ConversationsView: View {
             }
             .refreshable { await load() }
             .task { await load() }
-        }
     }
 
     private func load() async {
