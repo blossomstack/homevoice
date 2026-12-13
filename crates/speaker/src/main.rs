@@ -22,6 +22,10 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use buttons::Button;
 use player::Player;
 
+/// The server pings every 10 s; this long without a word means the connection is dead.
+const SERVER_SILENT: Duration = Duration::from_secs(30);
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct Args {
     server: String,
     token: String,
@@ -147,37 +151,54 @@ async fn session(
                 local.mute.set(!local.mute.on.get());
             }
         }
+        // A dead connection (the network dropped without a close) shows up as silence or
+        // a send that never finishes: reconnect instead of streaming into it for minutes.
+        macro_rules! send {
+            ($m:expr) => {
+                tokio::time::timeout(SEND_TIMEOUT, tx.send($m)).await.context("send stalled")??
+            };
+        }
         let hello = serde_json::json!({"type": "hello", "name": args.name, "muted": local.mute.on.get(), "channels": capture::CHANNELS});
-        tx.send(Message::text(hello.to_string())).await?;
+        send!(Message::text(hello.to_string()));
+        let mut heard = Instant::now();
+        let mut check = tokio::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
                 Some(chunk) = mic.recv() => {
                     if !local.mute.on.get() {
-                        tx.send(Message::binary(chunk)).await?;
+                        send!(Message::binary(chunk));
                     }
                 }
                 Some(playing) = playback.recv() => {
-                    tx.send(Message::text(serde_json::json!({"type": "playback", "playing": playing}).to_string())).await?;
+                    send!(Message::text(serde_json::json!({"type": "playback", "playing": playing}).to_string()));
                 }
                 Some(b) = buttons.recv() => match b {
                     Button::VolumeDown => local.volume.step(-3),
                     Button::VolumeUp => local.volume.step(3),
-                    Button::Talk => tx.send(Message::text(serde_json::json!({"type": "button", "name": "talk"}).to_string())).await?,
+                    Button::Talk => send!(Message::text(serde_json::json!({"type": "button", "name": "talk"}).to_string())),
                     Button::ToggleMute => {
                         local.mute.set(!local.mute.on.get());
-                        tx.send(local.mute.status()).await?;
+                        send!(local.mute.status());
                     }
                 },
-                msg = rx.next() => match msg.context("server closed")?? {
-                    Message::Binary(pcm) => local.player.play(pcm.to_vec()),
-                    Message::Text(t) => {
-                        if handle(&t, local) {
-                            tx.send(local.mute.status()).await?;
+                msg = rx.next() => {
+                    heard = Instant::now();
+                    match msg.context("server closed")?? {
+                        Message::Binary(pcm) => local.player.play(pcm.to_vec()),
+                        Message::Text(t) => {
+                            if handle(&t, local) {
+                                send!(local.mute.status());
+                            }
                         }
+                        Message::Close(_) => anyhow::bail!("server closed"),
+                        _ => {} // pings: tungstenite answers them
                     }
-                    Message::Close(_) => anyhow::bail!("server closed"),
-                    _ => {}
-                },
+                }
+                _ = check.tick() => {
+                    if heard.elapsed() > SERVER_SILENT {
+                        anyhow::bail!("nothing from the server for {}s", heard.elapsed().as_secs());
+                    }
+                }
             }
         }
     };
