@@ -236,7 +236,10 @@ pub async fn transcribe_expecting(http: &reqwest::Client, base: &str, pcm: &[i16
         messages.push(json!({"role": "system", "content": w}));
     }
     messages.push(json!({"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": audio, "format": "wav"}}]}));
-    let body = json!({"messages": messages, "temperature": 0});
+    // Speech models sometimes fall into repeating themselves; without a cap one clip once
+    // generated for over an hour. About 12 tokens per second of audio is plenty.
+    let max_tokens = 32 + pcm.len() * 12 / MIC_RATE;
+    let body = json!({"messages": messages, "temperature": 0, "max_tokens": max_tokens});
     let resp = http.post(format!("{}/v1/chat/completions", base.trim_end_matches('/'))).json(&body).send().await.context("recognizer")?;
     if !resp.status().is_success() {
         bail!("recognizer {}: {}", resp.status(), resp.text().await.unwrap_or_default());
