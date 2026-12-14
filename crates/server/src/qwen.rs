@@ -25,11 +25,12 @@ pub struct Qwen {
 }
 
 impl Qwen {
-    /// From QWEN4_BASE_URL / QWEN4_API_KEY (QWEN4_CHAT_MODEL, default qwen4-instant).
+    /// From QWEN4_BASE_URL / QWEN4_API_KEY (QWEN4_CHAT_MODEL, default qwen4-35b-a3b: with
+    /// thinking off it answered in 0.6 s where qwen4-instant took 4).
     pub fn from_env() -> Option<Self> {
         let base = std::env::var("QWEN4_BASE_URL").ok().filter(|s| !s.is_empty())?;
         let key = std::env::var("QWEN4_API_KEY").ok().filter(|s| !s.is_empty())?;
-        let model = std::env::var("QWEN4_CHAT_MODEL").unwrap_or_else(|_| "qwen4-instant".into());
+        let model = std::env::var("QWEN4_CHAT_MODEL").unwrap_or_else(|_| "qwen4-35b-a3b".into());
         let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().ok()?;
         Some(Qwen { base: base.trim_end_matches('/').to_string(), key, model, http })
     }
@@ -44,7 +45,10 @@ impl Qwen {
             let content = if i == last && role == "user" { format!("{content}{REMINDER}") } else { content };
             chat.push(json!({"role": role, "content": content}));
         }
-        let body = json!({"model": self.model, "messages": chat, "max_tokens": 400, "stream": true});
+        let body = json!({
+            "model": self.model, "messages": chat, "max_tokens": 400, "stream": true,
+            "chat_template_kwargs": {"enable_thinking": false},
+        });
         let resp = self
             .http
             .post(format!("{}/v1/chat/completions", self.base))
