@@ -37,6 +37,8 @@ const CALENDAR_PROMPT: &str = "\n\nThe family's Google calendars are connected: 
 
 pub struct Brain {
     claude: Claude,
+    /// Answers instead when Claude can't be reached (qwen.rs).
+    qwen: Option<crate::qwen::Qwen>,
     home: Arc<Home>,
     store: Arc<Store>,
     google: Option<Arc<Google>>,
@@ -55,8 +57,8 @@ pub struct Outcome {
 }
 
 impl Brain {
-    pub fn new(claude: Claude, home: Arc<Home>, store: Arc<Store>, google: Option<Arc<Google>>) -> Self {
-        Brain { claude, home, store, google, history: Mutex::default() }
+    pub fn new(claude: Claude, qwen: Option<crate::qwen::Qwen>, home: Arc<Home>, store: Arc<Store>, google: Option<Arc<Google>>) -> Self {
+        Brain { claude, qwen, home, store, google, history: Mutex::default() }
     }
 
     /// Answers `said`, streaming the reply's text to `text`. The conversation is only
@@ -69,7 +71,17 @@ impl Brain {
         let tools = self.tools(&settings.model);
         let mut end = false;
         for _ in 0..8 {
-            let turn = self.claude.turn(&settings.model, &settings.effort, &system, &tools, &messages, &text).await?;
+            let turn = match self.claude.turn(&settings.model, &settings.effort, &system, &tools, &messages, &text).await {
+                Ok(t) => t,
+                // Nothing was said yet: the LAN model answers instead, without tools.
+                Err(e) if messages.last().is_some_and(|m| m["content"].is_string()) && self.qwen.is_some() => {
+                    tracing::warn!("claude: {e:#}; answering with Qwen4");
+                    let reply = self.qwen.as_ref().unwrap().chat(&system, &messages, &text).await?;
+                    messages.push(json!({"role": "assistant", "content": reply}));
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
             let _ = text.send("\n".into()); // a phrase boundary between turns
             messages.push(json!({"role": "assistant", "content": turn.content}));
             match turn.stop_reason.as_str() {

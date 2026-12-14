@@ -9,6 +9,7 @@ mod brain;
 mod claude;
 mod google;
 mod home;
+mod qwen;
 mod session;
 mod store;
 mod summary;
@@ -67,7 +68,10 @@ async fn main() -> Result<()> {
     let google = google::Google::new(store.clone(), &public_url).map(Arc::new);
     tracing::info!(calendar = google.is_some(), "Google Calendar");
     let home = Arc::new(home::Home::new());
-    let brain = Arc::new(brain::Brain::new(claude::Claude::new(env("ANTHROPIC_API_KEY")?), home.clone(), store.clone(), google.clone()));
+    let qwen = qwen::Qwen::from_env();
+    tracing::info!(qwen4_fallback = qwen.is_some(), "brain");
+    let brain =
+        Arc::new(brain::Brain::new(claude::Claude::new(env("ANTHROPIC_API_KEY")?), qwen, home.clone(), store.clone(), google.clone()));
     let models = std::path::PathBuf::from(env_or("HOMEVOICE_MODELS", "/models"));
     // The speech recognizer for the transcript (stacks/homevoice "asr"); without it,
     // audio is kept and transcribed once it's there.
