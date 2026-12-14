@@ -16,6 +16,10 @@ use crate::store::Store;
 const FORGET_AFTER: Duration = Duration::from_secs(30 * 60);
 const MAX_MESSAGES: usize = 80;
 
+const SHORT_PROMPT: &str = "你是小土豆，一家人客厅音箱上的语音助手。你说的话会被读出来：只用口语短句，通常一句话，\
+不用列表和符号；中文问就用中文简体答，英文问就用英文答。只回答问的事，不客套、不反问、不加建议。\
+每条消息开头方括号里是当前时间，别念出来。如果听到的话不是对你说的，只回复 <silent/>。";
+
 const PROMPT: &str = "You are 小土豆 (Little Potato; in English just Potato), the voice assistant on a speaker in a family's home.
 
 Everything you write is spoken aloud by a text-to-speech voice. Write plain spoken sentences: no markdown, lists, emoji, URLs or symbols; say numbers, times and units the way a person would. Be brief, like a person answering across the room: answer exactly what was asked, usually in one short sentence, often just a few words (\"在。\", \"晚上十点五十四分。\", \"Done, ten minutes.\"). Don't add offers of help, follow-up questions, suggestions, caveats, or restate the question, and don't say \"您\" when \"你\" will do. For choices or lists, give at most three. Go longer only when someone asks for detail, an explanation or a story. Reply in the language the person spoke, Chinese or English (simplified characters for Chinese).
@@ -76,7 +80,7 @@ impl Brain {
                 // Nothing was said yet: the LAN model answers instead, without tools.
                 Err(e) if messages.last().is_some_and(|m| m["content"].is_string()) && self.qwen.is_some() => {
                     tracing::warn!("claude: {e:#}; answering with Qwen4");
-                    let reply = self.qwen.as_ref().unwrap().chat(&system, &messages, &text).await?;
+                    let reply = self.qwen.as_ref().unwrap().chat(&self.short_system(), &messages, &text).await?;
                     messages.push(json!({"role": "assistant", "content": reply}));
                     break;
                 }
@@ -136,6 +140,22 @@ impl Brain {
         let mut h = self.history.lock().unwrap();
         h.messages = messages;
         h.last = Some(Instant::now());
+    }
+
+    /// A few lines for the LAN model: it reads long prompts slowly (Potato's full prompt
+    /// put 19 s before its first word) and has no tools to describe anyway.
+    fn short_system(&self) -> String {
+        let notes: Vec<String> = self.store.notes().unwrap_or_default().into_iter().map(|n| format!("- {}", n.text)).collect();
+        let mut s = String::from(SHORT_PROMPT);
+        if !notes.is_empty() {
+            s.push_str("\n家里的事（记着的）：\n");
+            s.push_str(&notes.join("\n"));
+        }
+        let location = self.store.settings().location;
+        if !location.trim().is_empty() {
+            s.push_str(&format!("\n家在{location}。"));
+        }
+        s
     }
 
     fn system(&self) -> String {

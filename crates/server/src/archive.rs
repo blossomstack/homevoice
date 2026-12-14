@@ -332,7 +332,9 @@ impl Segmenter {
         c.silero_vad.threshold = 0.3;
         c.silero_vad.min_silence_duration = 0.5;
         c.silero_vad.min_speech_duration = 0.25;
-        c.silero_vad.max_speech_duration = 25.0;
+        // Speech that never pauses (a video playing) is cut here: a 小土豆 in it must not
+        // wait for the end of 25 s before the transcript wake can hear it.
+        c.silero_vad.max_speech_duration = 8.0;
         c.sample_rate = MIC_RATE as i32;
         c.num_threads = 1;
         let vad = sherpa_onnx::VoiceActivityDetector::create(&c, 60.0).ok_or_else(|| anyhow!("loading the VAD model"))?;
